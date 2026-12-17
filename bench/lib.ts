@@ -2,9 +2,9 @@
  * Benchmark harness primitives.
  *
  * Measurement model (revised after methodology review):
- * - The server under test ALWAYS runs in a separate process (spawnServer) so the
+ * - The server under test normally runs in a separate process (spawnServer) so the
  *   measuring client never shares an event loop with it. embedServer appears
- *   only in the explicit embed-vs-spawn comparison case.
+ *   in the launch-mode comparison and embedded workloads (group G).
  * - Headline cases run against a file-backed WAL DB (the real product config);
  *   :memory: appears only as the "storage ceiling" leg of the persistence case.
  * - Closed-loop sequential numbers are SERVICE TIME at concurrency 1, not
@@ -12,7 +12,7 @@
  *   background load use the open-loop generator (intended-send-time latency).
  * - Throughput uses a sliding window: `depth` workers each issue the next op as
  *   soon as their previous one completes — no Promise.all batch-drain bubble.
- * - Timed loops never allocate: keys are precomputed, samples land in a
+ * - Keys are precomputed for the main cases. Samples land in a
  *   preallocated Float64Array.
  * - Clients disable autoReconnect so a torn-down server can't leak retry work
  *   into the next case.
@@ -298,7 +298,8 @@ export function keyArray(prefix: string, n: number): string[] {
 /** Deterministic LCG for reproducible workload mixes. */
 export function lcg(seed: number): () => number {
   let x = seed;
-  return () => (x = (x * 1103515245 + 12345) & 0x7fffffff);
+  // Preserve all 32 bits through the multiply and sample high bits for small moduli.
+  return () => ((x = (Math.imul(x, 1664525) + 1013904223) >>> 0) >>> 1);
 }
 
 /** Preload string keys via windowed SETs (not timed). */
@@ -324,6 +325,7 @@ export class Results {
 
   add(id: string, name: string, params: Record<string, unknown>, metrics: Record<string, unknown>): void {
     this.cases.push({ id, name, params, metrics });
-    console.error(`  ✓ ${id} ${name}: ${JSON.stringify(metrics).slice(0, 200)}`);
+    const status = "error" in metrics ? "✗" : "✓";
+    console.error(`  ${status} ${id} ${name} ${JSON.stringify(metrics).slice(0, 200)}`);
   }
 }

@@ -11,7 +11,10 @@ export function mget(ctx: CommandContext): Reply {
   ctx.requireArgc(1);
   const out: Reply[] = [];
   for (let i = 0; i < ctx.argc; i++) {
-    out.push(R.bulk(ctx.storage.kvGet(ctx.arg(i), ctx.nowMs)));
+    const key = ctx.arg(i);
+    out.push(
+      R.bulk(ctx.storage.typeOf(key, ctx.nowMs) === "string" ? ctx.storage.kvGet(key, ctx.nowMs) : null),
+    );
   }
   return R.array(out);
 }
@@ -45,7 +48,8 @@ export function msetnx(ctx: CommandContext): Reply {
 export function setex(ctx: CommandContext): Reply {
   ctx.requireExactArgc(3);
   const seconds = Number(ctx.int(1));
-  if (seconds <= 0) throw Errors.invalidExpire("setex"); // Redis semantics
+  if (seconds <= 0 || !Number.isSafeInteger(ctx.nowMs + seconds * 1000))
+    throw Errors.invalidExpire("setex"); // Redis semantics
   ctx.storage.kvSet(ctx.arg(0), ctx.arg(2), ctx.nowMs, {
     expireAtMs: ctx.nowMs + seconds * 1000,
   });
@@ -55,7 +59,7 @@ export function setex(ctx: CommandContext): Reply {
 export function psetex(ctx: CommandContext): Reply {
   ctx.requireExactArgc(3);
   const ms = Number(ctx.int(1));
-  if (ms <= 0) throw Errors.invalidExpire("psetex"); // Redis semantics
+  if (ms <= 0 || !Number.isSafeInteger(ctx.nowMs + ms)) throw Errors.invalidExpire("psetex"); // Redis semantics
   ctx.storage.kvSet(ctx.arg(0), ctx.arg(2), ctx.nowMs, { expireAtMs: ctx.nowMs + ms });
   return R.ok();
 }

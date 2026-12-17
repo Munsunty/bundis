@@ -16,6 +16,9 @@ data.db*
 coverage
 *.lcov
 
+# Local smoke tests and partial benchmark runs
+bench/results.local.json
+
 # logs
 logs
 _.log

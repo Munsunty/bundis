@@ -43,13 +43,18 @@ export function exec(ctx: CommandContext): Reply {
   }
   clearWatch(ctx);
 
-  const results = ctx.storage.withTransaction(() =>
-    txn.queued.map((cmd) => {
-      const reply = executeCore(conn, cmd, ctx.server, ctx.nowMs);
-      return reply ?? R.nullReply();
-    }),
-  );
-  return R.array(results);
+  conn.executing = true;
+  try {
+    const results = ctx.storage.withTransaction(() =>
+      txn.queued.map((cmd) => {
+        const reply = executeCore(conn, cmd, ctx.server, ctx.nowMs);
+        return reply ?? R.nullReply();
+      }),
+    );
+    return R.array(results);
+  } finally {
+    conn.executing = false;
+  }
 }
 
 export function watch(ctx: CommandContext): Reply {
@@ -57,10 +62,14 @@ export function watch(ctx: CommandContext): Reply {
   if (ctx.conn.txn) return R.error("ERR", "WATCH inside MULTI is not allowed");
   const snap: WatchSnapshot = ctx.conn.watch ?? new Map();
   for (let i = 0; i < ctx.argc; i++) {
-    const key = ctx.arg(i);
+    const key = ctx.physical(ctx.arg(i));
     const k = hashKey(key);
     if (snap.has(k)) continue; // already watched: keep the earlier snapshot
-    snap.set(k, { key, version: ctx.server.watch.acquire(key) });
+    snap.set(k, {
+      key,
+      existed: ctx.server.storage.exists(key, ctx.nowMs),
+      version: ctx.server.watch.acquire(key),
+    });
   }
   ctx.conn.watch = snap;
   return R.ok();
@@ -75,7 +84,11 @@ export function reset(ctx: CommandContext): Reply {
   ctx.conn.txn = null;
   clearWatch(ctx);
   ctx.server.hub.drop(ctx.conn);
-  ctx.conn.state = "READY";
+  ctx.conn.authed = false;
+  ctx.conn.name = "";
+  ctx.conn.db = 0;
+  ctx.conn.proto = 2;
+  ctx.conn.state = "HANDSHAKE";
   return R.simple("RESET");
 }
 
@@ -88,8 +101,12 @@ function clearWatch(ctx: CommandContext): void {
 }
 
 function isWatchDirty(snap: WatchSnapshot, ctx: CommandContext): boolean {
-  for (const { key, version } of snap.values()) {
-    if (ctx.server.watch.peek(key) !== version) return true;
+  for (const { key, version, existed } of snap.values()) {
+    if (
+      ctx.server.watch.peek(key) !== version ||
+      (existed && !ctx.server.storage.exists(key, ctx.nowMs))
+    )
+      return true;
   }
   return false;
 }

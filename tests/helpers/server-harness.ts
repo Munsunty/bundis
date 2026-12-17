@@ -24,6 +24,7 @@ const CHURN = Bun.env.BUNDIS_TEST_MAINTENANCE === "worker";
 
 export interface HarnessOptions {
   dbPath?: string;
+  scripting?: boolean;
   password?: string | null;
   reaperIntervalMs?: number;
   maintenance?: "off" | "worker";
@@ -45,6 +46,10 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
   const tempDb = churn && opts.dbPath === undefined ? mkTempDbPath() : null;
   const config: ServerConfig = {
     ...loadConfig([]),
+    databases: 1,
+    unix: undefined,
+    tls: undefined,
+    scripting: opts.scripting ?? true,
     host: "127.0.0.1",
     port: 0,
     dbPath: tempDb ?? opts.dbPath ?? ":memory:",
@@ -52,7 +57,12 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
     reaperIntervalMs: opts.reaperIntervalMs ?? 50,
     maintenance: churn ? "worker" : (opts.maintenance ?? "off"),
     maintParams: churn
-      ? { "maint-interval-sec": "0", "maint-expired-threshold": "0", "maint-flush-budget-ms": "1", ...opts.maintParams }
+      ? {
+          "maint-interval-sec": "0",
+          "maint-expired-threshold": "0",
+          "maint-flush-budget-ms": "1",
+          ...opts.maintParams,
+        }
       : (opts.maintParams ?? {}),
   };
   const running = startServer(config);

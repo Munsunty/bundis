@@ -21,11 +21,15 @@ console.log(
     event: READY_EVENT,
     host: running.hostname,
     port: running.port,
+    unix: config.unix,
+    tls: !!config.tls,
     db: config.dbPath,
   }),
 );
 console.error(
-  `bundis listening on ${running.hostname}:${running.port} ` +
+  "bundis listening on " +
+    (config.unix ?? running.hostname + ":" + running.port) +
+    " " +
     `(db: ${config.dbPath}${config.password ? ", auth: on" : ""})`,
 );
 

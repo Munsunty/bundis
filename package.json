@@ -1,13 +1,13 @@
 {
   "name": "bundis",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Munsunty/bundis.git"
   },
   "module": "src/index.ts",
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "1.4.5"
   },
   "peerDependencies": {
     "typescript": "^5"
@@ -25,6 +25,10 @@
   "files": [
     "src",
     "README.md",
+    "README.ko.md",
+    "PERFORMANCE.md",
+    "PERFORMANCE.ko.md",
+    "bench/results.json",
     "CLAUDE.md"
   ],
   "keywords": [
@@ -44,5 +48,8 @@
     "test:worker": "BUNDIS_TEST_MAINTENANCE=worker bun test tests/contract",
     "typecheck": "bun x tsc --noEmit && bun x tsc --noEmit -p tsconfig.consumer.json"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "fengari-web": "0.1.4"
+  }
 }

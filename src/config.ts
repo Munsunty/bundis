@@ -19,6 +19,10 @@
 
 export interface ServerConfig {
   host: string;
+  databases?: number;
+  scripting?: boolean;
+  unix?: string;
+  tls?: { certFile: string; keyFile: string };
   port: number;
   dbPath: string;
   password: string | null;
@@ -55,7 +59,17 @@ export function loadConfig(argv: string[] = Bun.argv.slice(2)): ServerConfig {
   // Unless set explicitly, the hot cache takes 25% of the overall budget.
   const cacheMbRaw = flags["cache-mb"] ?? env.REDIS_CACHE_MB;
   const cacheMb = cacheMbRaw !== undefined ? int(cacheMbRaw, 64) : Math.floor(maxMemoryMb / 4);
+  const scripting = flags.scripting ?? env.BUNDIS_SCRIPTING ?? "on";
+  if (scripting !== "on" && scripting !== "off") throw new Error("--scripting must be on or off");
+  const certFile = flags["tls-cert"] ?? env.BUNDIS_TLS_CERT;
+  const keyFile = flags["tls-key"] ?? env.BUNDIS_TLS_KEY;
+  if (Boolean(certFile) !== Boolean(keyFile))
+    throw new Error("--tls-cert and --tls-key must be configured together");
   return {
+    scripting: scripting === "on",
+    databases: Number(flags.databases ?? env.BUNDIS_DATABASES ?? 1),
+    unix: flags.unix ?? env.BUNDIS_UNIX,
+    tls: certFile && keyFile ? { certFile, keyFile } : undefined,
     // Loopback by default: exposing a (possibly password-less) server to the
     // LAN must be an explicit decision (--host 0.0.0.0).
     host: flags.host ?? env.REDIS_HOST ?? "127.0.0.1",
@@ -68,9 +82,7 @@ export function loadConfig(argv: string[] = Bun.argv.slice(2)): ServerConfig {
     cacheMaxBytes: cacheMb * MB,
     cacheIdleMs: int(flags["cache-idle"] ?? env.REDIS_CACHE_IDLE_SEC, 300) * 1000,
     maintenance: maintenanceMode(flags.maintenance ?? env.REDIS_MAINTENANCE),
-    maintParams: Object.fromEntries(
-      Object.entries(flags).filter(([name]) => name.startsWith("maint-")),
-    ),
+    maintParams: Object.fromEntries(Object.entries(flags).filter(([name]) => name.startsWith("maint-"))),
   };
 }
 

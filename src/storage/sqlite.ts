@@ -9,19 +9,8 @@
  */
 
 import { Database } from "bun:sqlite";
-import {
-  NotFloatError,
-  NotIntegerError,
-  RespError,
-  TypeMismatchError,
-} from "../engine/errors";
-import type {
-  RedisType,
-  ScoreBound,
-  SetOptions,
-  StorageEngine,
-  ZAddOptions,
-} from "./types";
+import { NotFloatError, NotIntegerError, RespError, TypeMismatchError } from "../engine/errors";
+import type { RedisType, ScoreBound, SetOptions, StorageEngine, ZAddOptions } from "./types";
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
@@ -37,8 +26,7 @@ const SWEEP_BATCH = 1000;
  */
 export const ZSET_RANGE_SQL = {
   byRankAsc:
-    "SELECT member, score FROM zset_members WHERE key = ? " +
-    "ORDER BY score, member LIMIT ? OFFSET ?",
+    "SELECT member, score FROM zset_members WHERE key = ? " + "ORDER BY score, member LIMIT ? OFFSET ?",
   byRankDesc:
     "SELECT member, score FROM zset_members WHERE key = ? " +
     "ORDER BY score DESC, member DESC LIMIT ? OFFSET ?",
@@ -57,6 +45,7 @@ export interface SqliteStorageOptions {
   /** Hook invoked after FLUSHDB/FLUSHALL (per-key hooks can't enumerate). */
   readonly onFlushAll?: () => void;
   /** SQLite page-cache size in KB (PRAGMA cache_size). Default: SQLite's own. */
+  readonly databases?: number;
   readonly pageCacheKb?: number;
   /**
    * Hold the file lock for the process lifetime (PRAGMA locking_mode =
@@ -85,6 +74,7 @@ export interface DiskStats {
 
 /** Value-table name + child-row column per type (used by bounded counts). */
 export const CHILD_TABLES: Record<RedisType, { table: string; col: string }> = {
+  stream: { table: "kv", col: "key" },
   string: { table: "kv", col: "key" },
   hash: { table: "hash_fields", col: "field" },
   set: { table: "set_members", col: "member" },
@@ -108,6 +98,22 @@ export class SqliteStorage implements StorageEngine {
       this.#onWrite = opts.onWrite ?? (() => {});
       this.#onFlushAll = opts.onFlushAll ?? (() => {});
       this.#init(opts.pageCacheKb, opts.exclusive ?? true, opts.incrementalVacuum ?? false);
+      const databases = opts.databases ?? 1;
+      this.#db.exec("CREATE TABLE IF NOT EXISTS bundis_settings (databases INTEGER NOT NULL)");
+      const mode = this.#db.query("SELECT databases FROM bundis_settings LIMIT 1").get() as {
+        databases: number;
+      } | null;
+      if (mode && mode.databases !== databases) {
+        this.#db.close();
+        throw new Error("database file requires databases=" + mode.databases);
+      }
+      if (!mode && databases > 1) {
+        if (this.#db.query("SELECT 1 FROM keys LIMIT 1").get()) {
+          this.#db.close();
+          throw new Error("enabling logical databases requires an empty database file");
+        }
+        this.#db.query("INSERT INTO bundis_settings(databases) VALUES (?)").run(databases);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/locked|busy/i.test(msg)) {
@@ -162,6 +168,17 @@ export class SqliteStorage implements StorageEngine {
         PRIMARY KEY (key, field),
         FOREIGN KEY (key) REFERENCES keys(key) ON DELETE CASCADE
       ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS function_libraries (
+        source TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS field_expiry (
+        key BLOB NOT NULL, field BLOB NOT NULL, at INTEGER NOT NULL,
+        PRIMARY KEY (key, field),
+        FOREIGN KEY (key,field) REFERENCES hash_fields(key,field) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS field_expiry_at ON field_expiry(at);
+      CREATE TRIGGER IF NOT EXISTS clear_field_expiry AFTER UPDATE OF value ON hash_fields
+        BEGIN DELETE FROM field_expiry WHERE key = NEW.key AND field = NEW.field; END;
       CREATE TABLE IF NOT EXISTS set_members (
         key    BLOB NOT NULL,
         member BLOB NOT NULL,
@@ -197,9 +214,10 @@ export class SqliteStorage implements StorageEngine {
    * contends with the writer lock (was a p99 spike under TTL churn).
    */
   #meta(key: Uint8Array, now: number): { type: RedisType; expireAtMs: number | null } | null {
-    const row = this.#stmt(
-      "SELECT type, expire_at_ms FROM keys WHERE key = ?",
-    ).get(key) as { type: RedisType; expire_at_ms: number | null } | null;
+    const row = this.#stmt("SELECT type, expire_at_ms FROM keys WHERE key = ?").get(key) as {
+      type: RedisType;
+      expire_at_ms: number | null;
+    } | null;
     if (!row) return null;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return null;
     return { type: row.type, expireAtMs: row.expire_at_ms };
@@ -214,13 +232,11 @@ export class SqliteStorage implements StorageEngine {
    * data leak). Returns the live metadata (null if missing/just purged), so
    * callers that also need the type/TTL don't pay a second keys lookup.
    */
-  #metaPurging(
-    key: Uint8Array,
-    now: number,
-  ): { type: RedisType; expireAtMs: number | null } | null {
-    const row = this.#stmt(
-      "SELECT type, expire_at_ms FROM keys WHERE key = ?",
-    ).get(key) as { type: RedisType; expire_at_ms: number | null } | null;
+  #metaPurging(key: Uint8Array, now: number): { type: RedisType; expireAtMs: number | null } | null {
+    const row = this.#stmt("SELECT type, expire_at_ms FROM keys WHERE key = ?").get(key) as {
+      type: RedisType;
+      expire_at_ms: number | null;
+    } | null;
     if (!row) return null;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) {
       this.#deleteKey(key);
@@ -308,10 +324,9 @@ export class SqliteStorage implements StorageEngine {
    * passed meanwhile). Returns false when no row exists.
    */
   setExpireRaw(key: Uint8Array, expireAtMs: number | null): boolean {
-    const r = this.#stmt("UPDATE keys SET expire_at_ms = ? WHERE key = ?").run(
-      expireAtMs,
-      key,
-    ) as { changes: number };
+    const r = this.#stmt("UPDATE keys SET expire_at_ms = ? WHERE key = ?").run(expireAtMs, key) as {
+      changes: number;
+    };
     if (r.changes > 0) this.#onWrite(key);
     return r.changes > 0;
   }
@@ -413,6 +428,89 @@ export class SqliteStorage implements StorageEngine {
     });
   }
 
+  keysAfter(after: Uint8Array | null, limit: number, now: number): Uint8Array[] {
+    const sql =
+      "SELECT key FROM keys WHERE " +
+      (after ? "key > ? AND " : "") +
+      "(expire_at_ms IS NULL OR expire_at_ms > ?) ORDER BY key LIMIT ?";
+    const rows = this.#stmt(sql).all(...(after ? [after, now, limit] : [now, limit])) as {
+      key: Uint8Array;
+    }[];
+    return rows.map((row) => row.key);
+  }
+
+  streamGet(key: Uint8Array, now: number): Uint8Array | null {
+    if (!this.#expectType(key, "stream", now)) return null;
+    return (this.#stmt("SELECT value FROM kv WHERE key=?").get(key) as { value: Uint8Array }).value;
+  }
+
+  fieldTime(key: Uint8Array, field: Uint8Array, now: number): number | null {
+    if (!this.#expectType(key, "hash", now)) return null;
+    return (
+      (
+        this.#stmt("SELECT at FROM field_expiry WHERE key=? AND field=?").get(key, field) as {
+          at: number;
+        } | null
+      )?.at ?? null
+    );
+  }
+
+  setFieldTime(key: Uint8Array, field: Uint8Array, at: number | null, now: number): void {
+    if (!this.hExists(key, field, now)) return;
+    if (at === null) this.#stmt("DELETE FROM field_expiry WHERE key=? AND field=?").run(key, field);
+    else
+      this.#stmt("INSERT OR REPLACE INTO field_expiry(key,field,at) VALUES(?,?,?)").run(key, field, at);
+    this.#onWrite(key);
+  }
+
+  deadlines(until: number, parentTime = until) {
+    return this.#stmt(
+      "SELECT key,field,at FROM field_expiry JOIN keys USING(key) WHERE at<=? AND (expire_at_ms IS NULL OR expire_at_ms>?)",
+    ).all(until, parentTime) as import("./types").FieldDeadline[];
+  }
+
+  libraries() {
+    return (this.#stmt("SELECT source FROM function_libraries").all() as { source: string }[]).map(
+      (r) => r.source,
+    );
+  }
+  saveLibraries(sources: string[]) {
+    this.withTransaction(() => {
+      this.#stmt("DELETE FROM function_libraries").run();
+      const ins = this.#stmt("INSERT INTO function_libraries (source) VALUES (?)");
+      for (const source of sources) ins.run(source);
+    });
+  }
+
+  nextDeadline(parentTime = Date.now()): number {
+    return (
+      (
+        this.#stmt(
+          "SELECT MIN(at) AS at FROM field_expiry JOIN keys USING(key) WHERE expire_at_ms IS NULL OR expire_at_ms>?",
+        ).get(parentTime) as { at: number | null }
+      ).at ?? Infinity
+    );
+  }
+
+  keyspace(now: number, count: number) {
+    const result = Array.from({ length: count }, () => ({ keys: 0, expires: 0, ttlSum: 0 }));
+    const columns =
+      "count(*) AS keys, count(expire_at_ms) AS expires, coalesce(total(expire_at_ms-?),0) AS ttlSum";
+    const live = " FROM keys WHERE expire_at_ms IS NULL OR expire_at_ms>?";
+    if (count === 1) {
+      result[0] = this.#stmt("SELECT " + columns + live).get(
+        now,
+        now,
+      ) as import("./types").KeyspaceStats;
+    } else {
+      const rows = this.#stmt(
+        "SELECT hex(substr(key,1,2)) AS db," + columns + live + " GROUP BY db",
+      ).all(now, now) as (import("./types").KeyspaceStats & { db: string })[];
+      for (const { db, ...v } of rows) result[parseInt(db, 16)] = v;
+    }
+    return result;
+  }
+
   dbsize(now: number): number {
     // Count live keys without sweeping: INFO/DBSIZE polling must never pay
     // (or trigger) a reclamation pass.
@@ -452,46 +550,37 @@ export class SqliteStorage implements StorageEngine {
    * all come from one keys⋈kv point query (was two statements per GET — the
    * hottest read path). Also lets the hot cache fill without a pttl read-back.
    */
-  kvGetEx(
-    key: Uint8Array,
-    now: number,
-  ): { value: Uint8Array; expireAtMs: number | null } | null {
+  kvGetEx(key: Uint8Array, now: number): { value: Uint8Array; expireAtMs: number | null } | null {
     const row = this.#stmt(
       "SELECT k.type AS type, k.expire_at_ms AS expire_at_ms, v.value AS value " +
         "FROM keys k LEFT JOIN kv v ON v.key = k.key WHERE k.key = ?",
-    ).get(key) as
-      | { type: RedisType; expire_at_ms: number | null; value: Uint8Array | null }
-      | null;
+    ).get(key) as { type: RedisType; expire_at_ms: number | null; value: Uint8Array | null } | null;
     if (!row) return null;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return null;
     if (row.type !== "string") throw new TypeMismatchError(row.type, "string");
     return row.value === null ? null : { value: row.value, expireAtMs: row.expire_at_ms };
   }
 
-  kvSet(
-    key: Uint8Array,
-    value: Uint8Array,
-    now: number,
-    opts: SetOptions = {},
-  ): "set" | "noop" {
+  kvSet(key: Uint8Array, value: Uint8Array, now: number, opts: SetOptions = {}): "set" | "noop" {
     return this.withTransaction(() => {
       const meta = this.#metaPurging(key, now);
       if (opts.mode === "NX" && meta !== null) return "noop";
       if (opts.mode === "XX" && meta === null) return "noop";
-      if (meta !== null && meta.type !== "string") {
+      const type = opts.stream ? "stream" : "string";
+      if (meta !== null && meta.type !== type) {
         // Overwriting any existing type with a string is allowed in Redis.
         this.#deleteKey(key);
       }
       const expire =
         opts.expireAtMs !== undefined && opts.expireAtMs !== null
           ? opts.expireAtMs
-          : opts.keepTtl && meta?.type === "string"
+          : opts.keepTtl && meta
             ? (meta.expireAtMs ?? null)
             : null;
       this.#stmt(
-        "INSERT INTO keys(key, type, expire_at_ms) VALUES (?, 'string', ?) " +
-          "ON CONFLICT(key) DO UPDATE SET type='string', expire_at_ms=excluded.expire_at_ms",
-      ).run(key, expire);
+        "INSERT INTO keys(key, type, expire_at_ms) VALUES (?, ?, ?) " +
+          "ON CONFLICT(key) DO UPDATE SET type=excluded.type, expire_at_ms=excluded.expire_at_ms",
+      ).run(key, type, expire);
       this.#stmt(
         "INSERT INTO kv(key, value) VALUES (?, ?) " +
           "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -511,7 +600,7 @@ export class SqliteStorage implements StorageEngine {
       } else {
         n = parseIntStrict(cur);
       }
-      const next = n + delta;
+      const next = checkedInteger(n + delta);
       const buf = ENC.encode(next.toString());
       this.#stmt(
         "INSERT INTO keys(key, type, expire_at_ms) VALUES (?, 'string', NULL) " +
@@ -552,8 +641,7 @@ export class SqliteStorage implements StorageEngine {
   append(key: Uint8Array, value: Uint8Array, now: number): number {
     return this.withTransaction(() => {
       const cur = this.kvGet(key, now);
-      const next =
-        cur === null ? value : concatBytes(cur, value);
+      const next = cur === null ? value : concatBytes(cur, value);
       this.kvSet(key, next, now, { keepTtl: true });
       return next.length;
     });
@@ -561,11 +649,7 @@ export class SqliteStorage implements StorageEngine {
 
   // ── hash ───────────────────────────────────────────────────────────────---
 
-  hSet(
-    key: Uint8Array,
-    pairs: ReadonlyArray<readonly [Uint8Array, Uint8Array]>,
-    now: number,
-  ): number {
+  hSet(key: Uint8Array, pairs: ReadonlyArray<readonly [Uint8Array, Uint8Array]>, now: number): number {
     return this.withTransaction(() => {
       this.#expectTypePurging(key, "hash", now);
       this.#stmt(
@@ -594,9 +678,11 @@ export class SqliteStorage implements StorageEngine {
       "SELECT k.type AS type, k.expire_at_ms AS expire_at_ms, h.value AS value " +
         "FROM keys k LEFT JOIN hash_fields h ON h.key = k.key AND h.field = ? " +
         "WHERE k.key = ?",
-    ).get(field, key) as
-      | { type: RedisType; expire_at_ms: number | null; value: Uint8Array | null }
-      | null;
+    ).get(field, key) as {
+      type: RedisType;
+      expire_at_ms: number | null;
+      value: Uint8Array | null;
+    } | null;
     if (!row) return null;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return null;
     if (row.type !== "hash") throw new TypeMismatchError(row.type, "hash");
@@ -620,9 +706,10 @@ export class SqliteStorage implements StorageEngine {
 
   hGetAll(key: Uint8Array, now: number): Array<[Uint8Array, Uint8Array]> {
     if (!this.#expectType(key, "hash", now)) return [];
-    const rows = this.#stmt(
-      "SELECT field, value FROM hash_fields WHERE key = ?",
-    ).all(key) as Array<{ field: Uint8Array; value: Uint8Array }>;
+    const rows = this.#stmt("SELECT field, value FROM hash_fields WHERE key = ?").all(key) as Array<{
+      field: Uint8Array;
+      value: Uint8Array;
+    }>;
     return rows.map((r) => [r.field, r.value]);
   }
 
@@ -646,9 +733,9 @@ export class SqliteStorage implements StorageEngine {
 
   hLen(key: Uint8Array, now: number): number {
     if (!this.#expectType(key, "hash", now)) return 0;
-    const row = this.#stmt(
-      "SELECT COUNT(*) AS n FROM hash_fields WHERE key = ?",
-    ).get(key) as { n: number };
+    const row = this.#stmt("SELECT COUNT(*) AS n FROM hash_fields WHERE key = ?").get(key) as {
+      n: number;
+    };
     return row.n;
   }
 
@@ -657,9 +744,7 @@ export class SqliteStorage implements StorageEngine {
       "SELECT k.type AS type, k.expire_at_ms AS expire_at_ms, h.field AS hit " +
         "FROM keys k LEFT JOIN hash_fields h ON h.key = k.key AND h.field = ? " +
         "WHERE k.key = ?",
-    ).get(field, key) as
-      | { type: RedisType; expire_at_ms: number | null; hit: Uint8Array | null }
-      | null;
+    ).get(field, key) as { type: RedisType; expire_at_ms: number | null; hit: Uint8Array | null } | null;
     if (!row) return false;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return false;
     if (row.type !== "hash") throw new TypeMismatchError(row.type, "hash");
@@ -670,8 +755,10 @@ export class SqliteStorage implements StorageEngine {
     return this.withTransaction(() => {
       const cur = this.hGet(key, field, now);
       const n = cur === null ? 0n : parseIntStrict(cur);
-      const next = n + delta;
+      const next = checkedInteger(n + delta);
+      const at = this.fieldTime(key, field, now);
       this.hSet(key, [[field, ENC.encode(next.toString())]], now);
+      if (at !== null) this.setFieldTime(key, field, at, now);
       return next;
     });
   }
@@ -681,7 +768,11 @@ export class SqliteStorage implements StorageEngine {
       const cur = this.hGet(key, field, now);
       const n = cur === null ? 0 : parseFloatStrict(cur);
       const next = n + delta;
+      if (!Number.isFinite(next)) throw new NotFloatError();
+      if (!Number.isFinite(next)) throw new RespError("ERR", "increment would produce NaN or Infinity");
+      const at = this.fieldTime(key, field, now);
       this.hSet(key, [[field, ENC.encode(formatFloat(next))]], now);
+      if (at !== null) this.setFieldTime(key, field, at, now);
       return next;
     });
   }
@@ -703,8 +794,7 @@ export class SqliteStorage implements StorageEngine {
           "ON CONFLICT(key) DO NOTHING",
       ).run(key);
       const ins = this.#stmt(
-        "INSERT INTO set_members(key, member) VALUES (?, ?) " +
-          "ON CONFLICT(key, member) DO NOTHING",
+        "INSERT INTO set_members(key, member) VALUES (?, ?) " + "ON CONFLICT(key, member) DO NOTHING",
       );
       let added = 0;
       for (const m of members) {
@@ -732,9 +822,11 @@ export class SqliteStorage implements StorageEngine {
       "SELECT k.type AS type, k.expire_at_ms AS expire_at_ms, s.member AS hit " +
         "FROM keys k LEFT JOIN set_members s ON s.key = k.key AND s.member = ? " +
         "WHERE k.key = ?",
-    ).get(member, key) as
-      | { type: RedisType; expire_at_ms: number | null; hit: Uint8Array | null }
-      | null;
+    ).get(member, key) as {
+      type: RedisType;
+      expire_at_ms: number | null;
+      hit: Uint8Array | null;
+    } | null;
     if (!row) return false;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return false;
     if (row.type !== "set") throw new TypeMismatchError(row.type, "set");
@@ -752,17 +844,13 @@ export class SqliteStorage implements StorageEngine {
 
   sCard(key: Uint8Array, now: number): number {
     if (!this.#expectType(key, "set", now)) return 0;
-    const row = this.#stmt(
-      "SELECT COUNT(*) AS n FROM set_members WHERE key = ?",
-    ).get(key) as { n: number };
+    const row = this.#stmt("SELECT COUNT(*) AS n FROM set_members WHERE key = ?").get(key) as {
+      n: number;
+    };
     return row.n;
   }
 
-  sRandMember(
-    key: Uint8Array,
-    count: number | null,
-    now: number,
-  ): Uint8Array[] | Uint8Array | null {
+  sRandMember(key: Uint8Array, count: number | null, now: number): Uint8Array[] | Uint8Array | null {
     if (!this.#expectType(key, "set", now)) {
       return count === null ? null : [];
     }
@@ -774,9 +862,10 @@ export class SqliteStorage implements StorageEngine {
     }
     if (count >= 0) {
       return (
-        this.#stmt(
-          "SELECT member FROM set_members WHERE key = ? ORDER BY random() LIMIT ?",
-        ).all(key, count) as Array<{ member: Uint8Array }>
+        this.#stmt("SELECT member FROM set_members WHERE key = ? ORDER BY random() LIMIT ?").all(
+          key,
+          count,
+        ) as Array<{ member: Uint8Array }>
       ).map((r) => r.member);
     }
     // Negative count: |count| picks WITH repeats — needs independent draws, so
@@ -790,11 +879,7 @@ export class SqliteStorage implements StorageEngine {
     return out;
   }
 
-  sPop(
-    key: Uint8Array,
-    count: number | null,
-    now: number,
-  ): Uint8Array[] | Uint8Array | null {
+  sPop(key: Uint8Array, count: number | null, now: number): Uint8Array[] | Uint8Array | null {
     return this.withTransaction(() => {
       if (!this.#expectType(key, "set", now)) {
         return count === null ? null : [];
@@ -834,9 +919,10 @@ export class SqliteStorage implements StorageEngine {
       }
     ).n;
     if (n === 0) return undefined;
-    const row = this.#stmt(
-      "SELECT member FROM set_members WHERE key = ? LIMIT 1 OFFSET ?",
-    ).get(key, Math.floor(Math.random() * n)) as { member: Uint8Array } | null;
+    const row = this.#stmt("SELECT member FROM set_members WHERE key = ? LIMIT 1 OFFSET ?").get(
+      key,
+      Math.floor(Math.random() * n),
+    ) as { member: Uint8Array } | null;
     return row?.member;
   }
 
@@ -860,13 +946,13 @@ export class SqliteStorage implements StorageEngine {
    * scan of the key's rows (measured 7ms on a 100k list).
    */
   #listBounds(key: Uint8Array): { min: number; max: number } | null {
-    const mn = this.#stmt(
-      "SELECT MIN(seq) AS v FROM list_items WHERE key = ?",
-    ).get(key) as { v: number | null };
+    const mn = this.#stmt("SELECT MIN(seq) AS v FROM list_items WHERE key = ?").get(key) as {
+      v: number | null;
+    };
     if (mn.v === null) return null;
-    const mx = this.#stmt(
-      "SELECT MAX(seq) AS v FROM list_items WHERE key = ?",
-    ).get(key) as { v: number | null };
+    const mx = this.#stmt("SELECT MAX(seq) AS v FROM list_items WHERE key = ?").get(key) as {
+      v: number | null;
+    };
     return { min: mn.v, max: mx.v! };
   }
 
@@ -927,11 +1013,7 @@ export class SqliteStorage implements StorageEngine {
         "SELECT value FROM list_items WHERE key = ? AND seq BETWEEN ? AND ? " +
           `ORDER BY seq ${side === "L" ? "ASC" : "DESC"}`,
       ).all(key, lo, hi) as Array<{ value: Uint8Array }>;
-      this.#stmt("DELETE FROM list_items WHERE key = ? AND seq BETWEEN ? AND ?").run(
-        key,
-        lo,
-        hi,
-      );
+      this.#stmt("DELETE FROM list_items WHERE key = ? AND seq BETWEEN ? AND ?").run(key, lo, hi);
       this.#dropIfEmptyList(key);
       this.#onWrite(key);
       const values = rows.map((r) => r.value);
@@ -948,9 +1030,11 @@ export class SqliteStorage implements StorageEngine {
     const e = Math.min(len - 1, stop < 0 ? len + stop : stop);
     if (s > e) return [];
     return (
-      this.#stmt(
-        "SELECT value FROM list_items WHERE key = ? AND seq BETWEEN ? AND ? ORDER BY seq",
-      ).all(key, bounds.min + s, bounds.min + e) as Array<{ value: Uint8Array }>
+      this.#stmt("SELECT value FROM list_items WHERE key = ? AND seq BETWEEN ? AND ? ORDER BY seq").all(
+        key,
+        bounds.min + s,
+        bounds.min + e,
+      ) as Array<{ value: Uint8Array }>
     ).map((r) => r.value);
   }
 
@@ -968,9 +1052,10 @@ export class SqliteStorage implements StorageEngine {
     const len = bounds.max - bounds.min + 1;
     const i = index < 0 ? len + index : index;
     if (i < 0 || i >= len) return null;
-    const row = this.#stmt(
-      "SELECT value FROM list_items WHERE key = ? AND seq = ?",
-    ).get(key, bounds.min + i) as { value: Uint8Array } | null;
+    const row = this.#stmt("SELECT value FROM list_items WHERE key = ? AND seq = ?").get(
+      key,
+      bounds.min + i,
+    ) as { value: Uint8Array } | null;
     return row ? row.value : null;
   }
 
@@ -991,9 +1076,7 @@ export class SqliteStorage implements StorageEngine {
       this.#expectTypePurging(key, "zset", now);
       const get = this.#stmt("SELECT score FROM zset_members WHERE key = ? AND member = ?");
       const ins = this.#stmt("INSERT INTO zset_members(key, member, score) VALUES (?, ?, ?)");
-      const upd = this.#stmt(
-        "UPDATE zset_members SET score = ? WHERE key = ? AND member = ?",
-      );
+      const upd = this.#stmt("UPDATE zset_members SET score = ? WHERE key = ? AND member = ?");
       // XX against a missing key must not create an empty key row, so the
       // keys upsert is deferred until the first member actually lands.
       let keyEnsured = false;
@@ -1036,9 +1119,10 @@ export class SqliteStorage implements StorageEngine {
   ): number | null {
     return this.withTransaction(() => {
       this.#expectTypePurging(key, "zset", now);
-      const cur = this.#stmt(
-        "SELECT score FROM zset_members WHERE key = ? AND member = ?",
-      ).get(key, member) as { score: number } | null;
+      const cur = this.#stmt("SELECT score FROM zset_members WHERE key = ? AND member = ?").get(
+        key,
+        member,
+      ) as { score: number } | null;
       if (cur === null) {
         if (opts.mode === "XX") return null;
         this.#stmt(
@@ -1081,9 +1165,7 @@ export class SqliteStorage implements StorageEngine {
       "SELECT k.type AS type, k.expire_at_ms AS expire_at_ms, z.score AS score " +
         "FROM keys k LEFT JOIN zset_members z ON z.key = k.key AND z.member = ? " +
         "WHERE k.key = ?",
-    ).get(member, key) as
-      | { type: RedisType; expire_at_ms: number | null; score: number | null }
-      | null;
+    ).get(member, key) as { type: RedisType; expire_at_ms: number | null; score: number | null } | null;
     if (!row) return null;
     if (row.expire_at_ms !== null && row.expire_at_ms <= now) return null;
     if (row.type !== "zset") throw new TypeMismatchError(row.type, "zset");
@@ -1092,9 +1174,9 @@ export class SqliteStorage implements StorageEngine {
 
   zCard(key: Uint8Array, now: number): number {
     if (!this.#expectType(key, "zset", now)) return 0;
-    const row = this.#stmt(
-      "SELECT COUNT(*) AS n FROM zset_members WHERE key = ?",
-    ).get(key) as { n: number };
+    const row = this.#stmt("SELECT COUNT(*) AS n FROM zset_members WHERE key = ?").get(key) as {
+      n: number;
+    };
     return row.n;
   }
 
@@ -1145,9 +1227,11 @@ export class SqliteStorage implements StorageEngine {
     // LIMIT/OFFSET here skips entries inside the (key, score, member) index
     // run — same O(start + n) class as the ZRANK count-scan, no row
     // materialization and no sort (guarded by the query-plan test).
-    const rows = this.#stmt(
-      rev ? ZSET_RANGE_SQL.byRankDesc : ZSET_RANGE_SQL.byRankAsc,
-    ).all(key, e - s + 1, s) as Array<{ member: Uint8Array; score: number }>;
+    const rows = this.#stmt(rev ? ZSET_RANGE_SQL.byRankDesc : ZSET_RANGE_SQL.byRankAsc).all(
+      key,
+      e - s + 1,
+      s,
+    ) as Array<{ member: Uint8Array; score: number }>;
     return rows.map((r) => [r.member, r.score]);
   }
 
@@ -1251,12 +1335,16 @@ export class WriteGuardError extends Error {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+export function checkedInteger(n: bigint) {
+  if (BigInt.asIntN(64, n) !== n) throw new RespError("ERR", "increment or decrement would overflow");
+  return n;
+}
 export function parseIntStrict(bytes: Uint8Array): bigint {
-  const s = DEC.decode(bytes).trim();
-  if (!/^[+-]?\d+$/.test(s)) {
+  const s = DEC.decode(bytes);
+  if (s.length > 20 || !/^(0|-?[1-9]\d*)$/.test(s)) {
     throw new NotIntegerError();
   }
-  return BigInt(s);
+  return checkedInteger(BigInt(s));
 }
 
 export function parseFloatStrict(bytes: Uint8Array): number {

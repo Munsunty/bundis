@@ -10,9 +10,32 @@ import { R, type Reply } from "../resp/types";
 import type { Connection } from "../connection";
 
 export class PubSubHub {
+  #shards = new Map<string, Set<Connection>>();
   #channels = new Map<string, Set<Connection>>();
   #patterns = new Map<string, Set<Connection>>();
 
+  shard(conn: Connection, name: string, on: boolean) {
+    if (on) {
+      addTo(this.#shards, name, conn);
+      conn.shards.add(name);
+    } else {
+      removeFrom(this.#shards, name, conn);
+      conn.shards.delete(name);
+    }
+  }
+  shardNames() {
+    return [...this.#shards.keys()];
+  }
+  shardCount(name: string) {
+    return this.#shards.get(name)?.size ?? 0;
+  }
+  spublish(name: string, data: Uint8Array) {
+    const subs = this.#shards.get(name);
+    if (!subs) return 0;
+    const frame = R.push([R.bulk("smessage"), R.bulk(name), R.bulk(data)]);
+    for (const sub of subs) sub.send(frame);
+    return subs.size;
+  }
   subscribe(conn: Connection, channel: string): number {
     addTo(this.#channels, channel, conn);
     conn.channels.add(channel);
@@ -41,6 +64,7 @@ export class PubSubHub {
   drop(conn: Connection): void {
     for (const ch of conn.channels) removeFrom(this.#channels, ch, conn);
     for (const p of conn.patterns) removeFrom(this.#patterns, p, conn);
+    for (const name of conn.shards) this.shard(conn, name, false);
     conn.channels.clear();
     conn.patterns.clear();
   }
@@ -58,12 +82,7 @@ export class PubSubHub {
     }
     for (const [pattern, conns] of this.#patterns) {
       if (!matchPattern(pattern, channel)) continue;
-      const frame = R.push([
-        R.bulk("pmessage"),
-        R.bulk(pattern),
-        R.bulk(channel),
-        R.bulk(message),
-      ]);
+      const frame = R.push([R.bulk("pmessage"), R.bulk(pattern), R.bulk(channel), R.bulk(message)]);
       for (const conn of conns) {
         conn.send(frame);
         n++;
@@ -97,11 +116,7 @@ function addTo(map: Map<string, Set<Connection>>, key: string, conn: Connection)
   s.add(conn);
 }
 
-function removeFrom(
-  map: Map<string, Set<Connection>>,
-  key: string,
-  conn: Connection,
-): void {
+function removeFrom(map: Map<string, Set<Connection>>, key: string, conn: Connection): void {
   const s = map.get(key);
   if (!s) return;
   s.delete(conn);
@@ -109,61 +124,56 @@ function removeFrom(
 }
 
 /** Redis-style glob match: `*` `?` `[...]` with `\` escapes. */
-export function matchPattern(pattern: string, str: string): boolean {
-  return globMatch(pattern, 0, str, 0);
-}
-
-function globMatch(p: string, pi: number, s: string, si: number): boolean {
-  while (pi < p.length) {
-    const pc = p[pi]!;
-    if (pc === "*") {
-      while (pi + 1 < p.length && p[pi + 1] === "*") pi++;
-      if (pi + 1 === p.length) return true;
-      for (let k = si; k <= s.length; k++) {
-        if (globMatch(p, pi + 1, s, k)) return true;
-      }
-      return false;
-    }
-    if (si >= s.length) return false;
-    if (pc === "?") {
-      pi++;
-      si++;
+export function matchPattern(p: string, s: string): boolean {
+  // Retry from the last wildcard only. Enumerating every possible split
+  // recursively is exponential for patterns with multiple stars.
+  let i = 0,
+    j = 0,
+    star = -1,
+    retry = 0;
+  while (j < s.length) {
+    const token = p[i];
+    if (token === "*") {
+      star = ++i;
+      retry = j;
       continue;
     }
-    if (pc === "[") {
-      const close = p.indexOf("]", pi + 1);
-      if (close === -1) {
-        if (p[pi] !== s[si]) return false; // literal '['
-        pi++;
-        si++;
-        continue;
-      }
-      let negate = false;
-      let start = pi + 1;
-      if (p[start] === "^") {
-        negate = true;
-        start++;
-      }
-      let matched = false;
-      for (let k = start; k < close; k++) {
-        if (p[k + 1] === "-" && k + 2 < close) {
-          if (s[si]! >= p[k]! && s[si]! <= p[k + 2]!) matched = true;
+    const ch = s[j]!;
+    let ok = token === "?" || token === ch,
+      end = i + 1;
+    if (token === "\\" && end < p.length) ok = p[end++] === ch;
+    else if (token === "[") {
+      let k = end,
+        matched = false;
+      const neg = p[k] === "^";
+      if (neg) k++;
+      while (k < p.length && p[k] !== "]") {
+        if (p[k] === "\\" && k + 1 < p.length) {
+          if (p[++k] === ch) matched = true;
+        } else if (p[k + 1] === "-" && k + 2 < p.length && p[k + 2] !== "]") {
+          const a = p[k]!,
+            b = p[k + 2]!;
+          if ((a <= ch && ch <= b) || (b <= ch && ch <= a)) matched = true;
           k += 2;
-        } else if (p[k] === s[si]) {
-          matched = true;
-        }
+        } else if (p[k] === ch) matched = true;
+        k++;
       }
-      if (matched === negate) return false;
-      pi = close + 1;
-      si++;
+      if (k < p.length) {
+        ok = matched !== neg;
+        end = k + 1;
+      }
+    }
+    if (ok) {
+      i = end;
+      j++;
       continue;
     }
-    if (pc === "\\" && pi + 1 < p.length) pi++;
-    if (p[pi] !== s[si]) return false;
-    pi++;
-    si++;
+    if (star < 0) return false;
+    i = star;
+    j = ++retry;
   }
-  return si === s.length;
+  while (p[i] === "*") i++;
+  return i === p.length;
 }
 
 export type { Reply };

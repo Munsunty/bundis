@@ -50,19 +50,16 @@ export class NotFloatError extends Error {
   }
 }
 
-const WRONGTYPE_MSG =
-  "Operation against a key holding the wrong kind of value";
+const WRONGTYPE_MSG = "Operation against a key holding the wrong kind of value";
 
 export const Errors = {
   wrongType: () => new RespError("WRONGTYPE", WRONGTYPE_MSG),
-  wrongPass: () =>
-    new RespError("WRONGPASS", "invalid username-password pair or user is disabled."),
+  wrongPass: () => new RespError("WRONGPASS", "invalid username-password pair or user is disabled."),
   noAuth: () => new RespError("NOAUTH", "Authentication required."),
   syntax: () => new RespError("ERR", "syntax error"),
   notInt: () => new RespError("ERR", "value is not an integer or out of range"),
   notFloat: () => new RespError("ERR", "value is not a valid float"),
-  invalidExpire: (cmd: string) =>
-    new RespError("ERR", `invalid expire time in '${cmd}' command`),
+  invalidExpire: (cmd: string) => new RespError("ERR", `invalid expire time in '${cmd}' command`),
   wrongArgs: (cmd: string) =>
     new RespError("ERR", `wrong number of arguments for '${cmd.toLowerCase()}' command`),
   unknownCmd: (cmd: string, args: string[]) =>
@@ -76,12 +73,11 @@ export const Errors = {
   unsupportedInSubscribe: (cmd: string) =>
     new RespError(
       "ERR",
-      `Can't execute '${cmd.toLowerCase()}': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context`,
+      `Can't execute '${cmd.toLowerCase()}': only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PUBSUB / PING / QUIT / RESET are allowed in this context`,
     ),
   execWithoutMulti: () => new RespError("ERR", "EXEC without MULTI"),
   discardWithoutMulti: () => new RespError("ERR", "DISCARD without MULTI"),
-  execAbort: () =>
-    new RespError("EXECABORT", "Transaction discarded because of previous errors."),
+  execAbort: () => new RespError("EXECABORT", "Transaction discarded because of previous errors."),
 } as const;
 
 /** Translate a thrown error into a RESP error, mapping storage errors. */

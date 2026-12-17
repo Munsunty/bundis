@@ -60,7 +60,7 @@ export class WatchRegistry {
 }
 
 /** A connection's WATCH snapshot: key (as hash) → version observed at WATCH. */
-export type WatchSnapshot = Map<string, { key: Uint8Array; version: number }>;
+export type WatchSnapshot = Map<string, { key: Uint8Array; existed: boolean; version: number }>;
 
 /** Release every key in a snapshot (UNWATCH/EXEC/DISCARD/RESET/disconnect). */
 export function releaseSnapshot(registry: WatchRegistry, snap: WatchSnapshot): void {

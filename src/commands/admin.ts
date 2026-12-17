@@ -10,9 +10,11 @@
  * parameters (worker maintenance mode) are validated and applied at runtime.
  */
 
+import { matchPattern as globMatch } from "../sidecar/pubsub";
 import { R, type Reply } from "../resp/types";
-import { Errors } from "../engine/errors";
-import { commandCount } from "../dispatcher";
+import { Errors, RespError } from "../engine/errors";
+import { arities, positions, writes } from "../engine/arity";
+import { commandCount, commandNames } from "../dispatcher";
 import type { CommandContext } from "../engine/context";
 import { MAINT_PARAM_SPECS, parseMaintParams } from "../sidecar/maintenance";
 
@@ -26,14 +28,15 @@ export function dbsize(ctx: CommandContext): Reply {
   return R.int(ctx.storage.dbsize(ctx.nowMs));
 }
 
-/** FLUSHDB/FLUSHALL [ASYNC|SYNC] — single DB, so both clear everything. */
+/** FLUSHDB/FLUSHALL [ASYNC|SYNC] — clear one logical database or the whole keyspace. */
 export function flushall(ctx: CommandContext): Reply {
   if (ctx.argc > 1) return R.error("ERR", "syntax error");
   if (ctx.argc === 1) {
     const mode = ctx.upper(0);
     if (mode !== "ASYNC" && mode !== "SYNC") return R.error("ERR", "syntax error");
   }
-  ctx.storage.flushAll();
+  if (ctx.cmd === "FLUSHDB") ctx.storage.flushAll();
+  else ctx.server.storage.flushAll();
   return R.ok();
 }
 
@@ -44,7 +47,7 @@ function configValues(ctx: CommandContext): Record<string, string> {
     "maxmemory-policy": "noeviction",
     appendonly: "no",
     save: "",
-    databases: "1",
+    databases: String(ctx.server.databases.length),
     "proto-max-bulk-len": String(512 * 1024 * 1024),
     ...ctx.server.maintenance?.configValues(),
   };
@@ -93,38 +96,107 @@ export function config(ctx: CommandContext): Reply {
     case "REWRITE":
       return R.ok();
     default:
-      return R.error("ERR", `Unknown CONFIG subcommand or wrong number of arguments for '${ctx.str(0)}'`);
-  }
-}
-
-export function command(ctx: CommandContext): Reply {
-  if (ctx.argc === 0) return R.array([]); // full introspection unsupported; empty is accepted by clients
-  switch (ctx.upper(0)) {
-    case "COUNT":
-      return R.int(commandCount());
-    case "DOCS":
-      return R.map([]);
-    case "INFO":
-      // One reply element per requested command name (nil = no details), so
-      // positional consumers that map request→reply slots stay aligned.
-      return R.array(Array.from({ length: Math.max(0, ctx.argc - 1) }, () => R.nullReply()));
-    case "GETKEYS":
-    case "GETKEYSANDFLAGS":
-      return R.error("ERR", "The command has no key arguments");
-    default:
       return R.error(
         "ERR",
-        `Unknown subcommand or wrong number of arguments for '${ctx.str(0)}'. Try COMMAND HELP.`,
+        `Unknown CONFIG subcommand or wrong number of arguments for '${ctx.str(0)}'`,
       );
   }
 }
 
-/** Minimal glob: `*`, `?` (enough for CONFIG GET patterns). */
-function globMatch(pattern: string, s: string): boolean {
-  const re = new RegExp(
-    "^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$",
-  );
-  return re.test(s);
+export function command(ctx: CommandContext): Reply {
+  const names = commandNames();
+  const info = (name: string): Reply => {
+    const arity = arities[name];
+    if (arity === undefined) return R.nullReply();
+    const [first, last, step] = positions(name);
+    const flags = writes.has(name) ? ["write"] : first ? ["readonly"] : [];
+    return R.array([
+      R.bulk(name.toLowerCase()),
+      R.int(arity),
+      R.set(flags.map((v) => R.bulk(v))),
+      R.int(first),
+      R.int(last),
+      R.int(step),
+      R.set([]),
+      R.set([]),
+      R.array([]),
+      R.array([]),
+    ]);
+  };
+  if (ctx.argc === 0) return R.array(names.map(info));
+  const requested =
+    ctx.argc === 1 ? names : Array.from({ length: ctx.argc - 1 }, (_, i) => ctx.upper(i + 1));
+  switch (ctx.upper(0)) {
+    case "COUNT":
+      return R.int(commandCount());
+    case "LIST": {
+      if (
+        ctx.argc !== 1 &&
+        (ctx.argc !== 4 || ctx.upper(1) !== "FILTERBY" || ctx.upper(2) !== "PATTERN")
+      )
+        throw Errors.syntax();
+      return R.set(
+        names
+          .map((v) => v.toLowerCase())
+          .filter((n) => ctx.argc === 1 || globMatch(ctx.str(3).toLowerCase(), n))
+          .map((v) => R.bulk(v)),
+      );
+    }
+    case "DOCS":
+      return R.map(requested.filter((n) => arities[n]).map((n) => [R.bulk(n.toLowerCase()), R.map([])]));
+    case "INFO":
+      return R.array(requested.map(info));
+    case "GETKEYS":
+    case "GETKEYSANDFLAGS": {
+      const name = ctx.upper(1);
+      if (!arities[name]) throw new RespError("ERR", "Invalid command specified");
+      let [first, last, step] = positions(name);
+      const args = ctx.args.slice(2);
+      const counts: Record<string, number> = {
+        EVAL: 2,
+        EVALSHA: 2,
+        FCALL: 2,
+        BLMPOP: 2,
+        BZMPOP: 2,
+        LMPOP: 1,
+        ZMPOP: 1,
+        ZDIFF: 1,
+        ZINTER: 1,
+        ZUNION: 1,
+        ZINTERCARD: 1,
+        SINTERCARD: 1,
+      };
+      const countIndex = counts[name];
+      if (countIndex) {
+        const n = Number(ctx.int(countIndex + 1));
+        first = countIndex + 1;
+        last = first + n - 1;
+        step = 1;
+      } else if (name === "XREAD" || name === "XREADGROUP") {
+        first = args.findIndex((_, j) => ctx.upper(j + 1) === "STREAMS") + 1;
+        last = first + (args.length - first) / 2 - 1;
+        step = 1;
+      } else if (name === "XINFO" || name === "XGROUP" || name === "OBJECT") {
+        first = last = 2;
+        step = 1;
+      }
+      if (!first) throw new RespError("ERR", "The command has no key arguments");
+      if (last < 0) last += args.length;
+      if (last >= args.length || !Number.isInteger(last)) throw Errors.syntax();
+      const keys: Reply[] = [];
+      for (let i = first; i <= last; i += step) {
+        const key = R.bulk(args[i]!);
+        keys.push(
+          ctx.upper(0) === "GETKEYS"
+            ? key
+            : R.array([key, R.set([R.bulk(writes.has(name) ? "RW" : "RO")])]),
+        );
+      }
+      return R.array(keys);
+    }
+    default:
+      throw new RespError("ERR", "Unknown subcommand or wrong number of arguments");
+  }
 }
 
 /**

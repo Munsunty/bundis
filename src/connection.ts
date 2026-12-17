@@ -37,6 +37,7 @@ export class Connection {
   readonly id = nextId++;
   state: ConnState = "HANDSHAKE";
   db = 0;
+  executing = false;
   authed = false;
   proto = 2; // upgraded to 3 on HELLO 3
   name = "";
@@ -44,6 +45,7 @@ export class Connection {
   readonly parser = new RespParser();
 
   // pub/sub
+  readonly shards = new Set<string>();
   readonly channels = new Set<string>();
   readonly patterns = new Set<string>();
 
@@ -76,7 +78,7 @@ export class Connection {
 
   /** True once the client has at least one active subscription. */
   inSubscribeMode(): boolean {
-    return this.subscriptionCount() > 0;
+    return this.subscriptionCount() > 0 || this.shards.size > 0;
   }
 
   /**

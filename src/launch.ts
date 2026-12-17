@@ -1,10 +1,10 @@
 /**
  * Public launchers for using bundis from another project.
  *
- * Two ways to run the server (both return a ready-to-use `redis://` URL for a
+ * Two ways to run the server (both return a ready-to-use connection URL for a
  * stock `Bun.RedisClient`):
  *
- * - {@link embedServer}  — in the **current** process. Zero IPC overhead, but
+ * - {@link embedServer}  — in the **current** process. Uses local sockets and
  *   shares the event loop with the host app (bun:sqlite is synchronous).
  * - {@link spawnServer}  — in a **separate** Bun process. Isolates the SQLite
  *   writer and any blocking work from the host app; resolves once the child
@@ -21,6 +21,16 @@ export const READY_EVENT = "bundis:ready";
 export interface LaunchOptions {
   /** Bind address (default "127.0.0.1"; use "0.0.0.0" to expose externally). */
   host?: string;
+  /** Set when creating a new DB file to use logical databases via SELECT. */
+  databases?: number;
+  /** Disable execution and loading of Lua scripts and functions with false. */
+  scripting?: boolean;
+  /** Concurrent client limit (default 10,000). */
+  maxClients?: number;
+  /** Absolute Unix socket path. Takes the place of TCP. */
+  unix?: string;
+  /** PEM files for the server certificate chain and key. */
+  tls?: { certFile: string; keyFile: string };
   /** TCP port (default 6379; 0 = pick an ephemeral port). */
   port?: number;
   /** SQLite file path (default "./data.db"; ":memory:" for non-persistent). */
@@ -70,7 +80,7 @@ export function embedServer(opts: LaunchOptions = {}): EmbeddedServer {
   return {
     host: running.hostname,
     port: running.port,
-    url: clientUrl(running.hostname, running.port, config.password),
+    url: clientUrl(running.hostname, running.port, config),
     server: running,
     stop: () => running.stop(),
   };
@@ -117,19 +127,39 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Spawne
   // every local user in `ps` for the lifetime of the child.
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.REDIS_PASSWORD;
+  delete env.BUNDIS_UNIX;
+  delete env.BUNDIS_TLS_CERT;
+  delete env.BUNDIS_TLS_KEY;
   if (config.password !== null) env.REDIS_PASSWORD = config.password;
   const proc = Bun.spawn(
     [
       opts.bunPath ?? process.execPath,
+      "--no-env-file",
       cliPath,
-      "--host", config.host,
-      "--port", String(config.port),
-      "--db", config.dbPath,
-      "--reaper", String(config.reaperIntervalMs),
-      "--max-memory-mb", String(Math.floor(config.maxMemoryBytes / (1024 * 1024))),
-      "--cache-mb", String(Math.floor(config.cacheMaxBytes / (1024 * 1024))),
-      "--cache-idle", String(Math.floor(config.cacheIdleMs / 1000)),
-      "--maintenance", config.maintenance ?? "auto",
+      "--scripting",
+      config.scripting ? "on" : "off",
+      "--max-clients",
+      String(config.maxClients),
+      "--host",
+      config.host,
+      "--databases",
+      String(config.databases ?? 1),
+      ...(config.unix ? ["--unix", config.unix] : []),
+      ...(config.tls ? ["--tls-cert", config.tls.certFile, "--tls-key", config.tls.keyFile] : []),
+      "--port",
+      String(config.port),
+      "--db",
+      config.dbPath,
+      "--reaper",
+      String(config.reaperIntervalMs),
+      "--max-memory-mb",
+      String(Math.floor(config.maxMemoryBytes / (1024 * 1024))),
+      "--cache-mb",
+      String(Math.floor(config.cacheMaxBytes / (1024 * 1024))),
+      "--cache-idle",
+      String(Math.floor(config.cacheIdleMs / 1000)),
+      "--maintenance",
+      config.maintenance ?? "auto",
       ...Object.entries(config.maintParams ?? {}).flatMap(([k, v]) => [`--${k}`, v]),
     ],
     { stdout: "pipe", stderr: "inherit", env },
@@ -147,7 +177,7 @@ export async function spawnServer(opts: SpawnServerOptions = {}): Promise<Spawne
   return {
     host: ready.host,
     port: ready.port,
-    url: clientUrl(ready.host, ready.port, config.password),
+    url: clientUrl(ready.host, ready.port, config),
     pid: proc.pid,
     async stop() {
       proc.kill();
@@ -162,6 +192,10 @@ function resolveConfig(opts: LaunchOptions): ServerConfig {
   const MB = 1024 * 1024;
   const maxMemoryMb = opts.maxMemoryMb ?? 256;
   return {
+    scripting: opts.scripting ?? true,
+    unix: opts.unix,
+    tls: opts.tls,
+    databases: opts.databases ?? 1,
     host: opts.host ?? "127.0.0.1",
     port: opts.port ?? 6379,
     dbPath: opts.dbPath ?? "./data.db",
@@ -169,7 +203,7 @@ function resolveConfig(opts: LaunchOptions): ServerConfig {
     // dropped (which would launch an open server — fail-open regression).
     password: opts.password ?? Bun.env.REDIS_PASSWORD ?? null,
     reaperIntervalMs: opts.reaperIntervalMs ?? 100,
-    maxClients: 10_000,
+    maxClients: opts.maxClients ?? 10_000,
     maxMemoryBytes: maxMemoryMb * MB,
     cacheMaxBytes: (opts.cacheMb ?? Math.floor(maxMemoryMb / 4)) * MB,
     cacheIdleMs: (opts.cacheIdleSec ?? 300) * 1000,
@@ -183,11 +217,12 @@ function resolveConfig(opts: LaunchOptions): ServerConfig {
   };
 }
 
-function clientUrl(host: string, port: number, password: string | null): string {
+function clientUrl(host: string, port: number, { password, tls, unix }: ServerConfig): string {
   // A wildcard bind address is not connectable; clients use loopback.
   const h = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const auth = password === null ? "" : `:${encodeURIComponent(password)}@`;
-  return `redis://${auth}${h}:${port}`;
+  if (unix) return "redis" + (tls ? "+tls" : "") + "+unix://" + auth + (auth ? "localhost" : "") + unix;
+  return (tls ? "rediss" : "redis") + "://" + auth + (h.includes(":") ? "[" + h + "]" : h) + ":" + port;
 }
 
 /** Scan child stdout line-by-line until the READY_EVENT JSON line appears. */
@@ -200,10 +235,7 @@ async function waitForReady(
   const deadline = Date.now() + timeoutMs;
   let buf = "";
   for (;;) {
-    const { done, value } = await Promise.race([
-      reader.read(),
-      rejectAfter(deadline - Date.now()),
-    ]);
+    const { done, value } = await Promise.race([reader.read(), rejectAfter(deadline - Date.now())]);
     if (done) {
       reader.releaseLock();
       throw new Error("bundis child exited before signalling ready");

@@ -2,7 +2,7 @@
  * Expiry commands (Phase 0): EXPIRE, PEXPIRE, EXPIREAT, PEXPIREAT, TTL, PTTL,
  * PERSIST. TTL/PTTL return -2 (missing), -1 (no expiry), or remaining time.
  *
- * EXPIRE-family commands accept one optional NX|XX|GT|LT flag (Redis ≥ 7.0):
+ * EXPIRE-family commands accept NX, XX, GT, LT and XX with GT or LT (Redis ≥ 7.0):
  * NX = only when no TTL exists, XX = only when one exists, GT/LT = only when
  * the new expiry is later/earlier than the current one (a key without TTL
  * counts as infinitely late, so GT never applies and LT always does).
@@ -33,6 +33,7 @@ export function pexpireat(ctx: CommandContext): Reply {
 }
 
 function expireGeneric(ctx: CommandContext, atMs: number): Reply {
+  if (!Number.isSafeInteger(atMs)) throw Errors.invalidExpire(ctx.cmd.toLowerCase());
   const flags: string[] = [];
   for (let i = 2; i < ctx.argc; i++) {
     const f = ctx.upper(i);
@@ -45,8 +46,7 @@ function expireGeneric(ctx: CommandContext, atMs: number): Reply {
   if (flags.includes("GT") && flags.includes("LT")) {
     return R.error("ERR", "GT and LT options at the same time are not compatible");
   }
-  const flag = (flags[0] ?? null) as "NX" | "XX" | "GT" | "LT" | null;
-  if (flag !== null) {
+  for (const flag of flags) {
     const cur = ctx.storage.pttl(ctx.arg(0), ctx.nowMs);
     if (cur === -2) return R.int(0); // missing key: no flag can apply
     const hasTtl = cur >= 0;
@@ -63,7 +63,7 @@ export function ttl(ctx: CommandContext): Reply {
   ctx.requireExactArgc(1);
   const ms = ctx.storage.pttl(ctx.arg(0), ctx.nowMs);
   if (ms < 0) return R.int(ms);
-  return R.int(Math.ceil(ms / 1000));
+  return R.int(Math.round(ms / 1000));
 }
 
 export function pttl(ctx: CommandContext): Reply {

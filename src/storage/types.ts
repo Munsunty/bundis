@@ -10,9 +10,11 @@
  * removed). Type collisions throw {@link ../engine/errors.TypeMismatchError}.
  */
 
-export type RedisType = "string" | "hash" | "set" | "list" | "zset";
+export type RedisType = "string" | "hash" | "set" | "list" | "zset" | "stream";
 
 export interface SetOptions {
+  /** Stream state uses the blob table with a distinct key type. */
+  readonly stream?: boolean;
   /** Absolute expiry epoch-ms to assign, or null to leave/clear per `keepTtl`. */
   readonly expireAtMs?: number | null;
   /** NX: only set if key does not exist. XX: only if it exists. */
@@ -38,7 +40,29 @@ export interface ZAddOptions {
   readonly ch?: boolean;
 }
 
+export interface FieldDeadline {
+  key: Uint8Array;
+  field: Uint8Array;
+  at: number;
+}
+export interface KeyspaceStats {
+  keys: number;
+  expires: number;
+  ttlSum: number;
+}
 export interface StorageEngine {
+  /** Live counts and remaining TTL totals across all logical databases. */
+  keyspace(now: number, count: number): KeyspaceStats[];
+  /** Ordered live keys, strictly after the supplied key. */
+  keysAfter(after: Uint8Array | null, limit: number, now: number): Uint8Array[];
+  streamGet(key: Uint8Array, now: number): Uint8Array | null;
+  fieldTime(key: Uint8Array, field: Uint8Array, now: number): number | null;
+  setFieldTime(key: Uint8Array, field: Uint8Array, at: number | null, now: number): void;
+  deadlines(until: number, parentTime?: number): FieldDeadline[];
+  nextDeadline(parentTime?: number): number;
+  libraries(): string[];
+  saveLibraries(sources: string[]): void;
+
   // ── meta / ttl ────────────────────────────────────────────────────────────
   /** Stored type of a live key, or null if missing/expired. */
   typeOf(key: Uint8Array, now: number): RedisType | null;
@@ -65,10 +89,7 @@ export interface StorageEngine {
    * caching layer fill on a miss without a second TTL query. Same semantics as
    * {@link kvGet} (lazy expiry, WRONGTYPE throw); null when missing/expired.
    */
-  kvGetEx?(
-    key: Uint8Array,
-    now: number,
-  ): { value: Uint8Array; expireAtMs: number | null } | null;
+  kvGetEx?(key: Uint8Array, now: number): { value: Uint8Array; expireAtMs: number | null } | null;
   /** Returns the value actually stored, or null when an NX/XX guard blocked it. */
   kvSet(key: Uint8Array, value: Uint8Array, now: number, opts?: SetOptions): "set" | "noop";
   /** Atomic add of `delta`; returns new value. Throws notInt on non-integer. */

@@ -1,372 +1,208 @@
-<div align="center">
-
 # bundis
 
-**A Redis-compatible server backed by SQLite — built for [Bun](https://bun.sh), and only Bun.**
+**English** · [한국어](./README.ko.md) · [Benchmarks](./PERFORMANCE.md) · [MIT](./LICENSE)
 
-Point a stock `Bun.RedisClient` at it and it just works. No Redis to install, no
-native add-ons, no external dependencies. Your data lives in a SQLite file and
-survives restarts.
+Run a Redis-compatible server **inside a Bun application**. Connect with the standard [`Bun.RedisClient`](https://bun.com/docs/runtime/redis) and store data in SQLite. One application can own its cache, sessions, counters, queues and Pub/Sub channels without installing Redis or running a container.
 
-[![Bun only](https://img.shields.io/badge/runtime-Bun%20only-f9f1e1?logo=bun&logoColor=black)](https://bun.sh)
-[![RESP3](https://img.shields.io/badge/protocol-RESP3-d33682)](https://github.com/redis/redis-specifications/blob/master/protocol/RESP3.md)
-[![SQLite WAL](https://img.shields.io/badge/storage-SQLite%20WAL-003b57?logo=sqlite&logoColor=white)](https://www.sqlite.org/wal.html)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+Designed for **one server per database file**. Tested with **Bun 1.4.5** over RESP3.
 
-```
-┌──────────────────┐   RESP3 over TCP    ┌──────────────────────────┐
-│  Bun.RedisClient │ ──────────────────▶ │  bundis                  │
-│  (stock, as-is)  │ ◀────────────────── │  Bun.listen + bun:sqlite │
-└──────────────────┘    RESP3 replies    └────────────┬─────────────┘
-                                                       ▼
-                                              SQLite file (WAL)
-```
-
-</div>
-
----
-
-## ⚡ Bun only — please read first
-
-> **bundis runs on the Bun runtime exclusively. It does not work on Node.js,
-> Deno, or any other runtime, and there are no plans to support them.**
-
-This is a deliberate design choice, not a limitation that will be "fixed":
-
-- The server is built on **Bun-native APIs** — `Bun.listen` (TCP), `bun:sqlite`
-  (storage), `Bun.spawn` (sidecar mode), `bun:test` (tests). These have no
-  drop-in equivalent outside Bun.
-- The only supported **client** is the stock [`Bun.RedisClient`](https://bun.sh/docs/api/redis),
-  which speaks RESP3. That wire contract — *correct bytes in, correct bytes
-  out* — is what bundis guarantees. Other Redis clients (ioredis, node-redis,
-  redis-py, …) are out of scope.
-- It ships as **TypeScript source**, executed directly by Bun. No build step,
-  no transpiled `dist/`.
-
-If your project isn't on Bun, bundis is not for you — and that's fine.
-
----
-
-## Why bundis?
-
-You want Redis-style data structures and pub/sub from a Bun app, but you don't
-want to run and operate a separate Redis server. bundis gives you the
-`Bun.RedisClient` API over a persistent, single-file backend:
-
-| | Redis | bundis |
-|---|---|---|
-| Install / ops | separate server to run | none — it's a Bun import or `bunx` |
-| Persistence | RDB/AOF | a SQLite file, always durable (WAL) |
-| Cold start | replays data (∝ dataset size) | **~13 ms**, independent of dataset |
-| Memory | whole dataset in RAM | disk-resident + a bounded hot cache |
-| Dependencies | — | **zero** (everything is Bun-native) |
-| Client | any | **`Bun.RedisClient` only** |
-
-It is **interface-compatible, not a performance clone** of Redis: the goal is
-that your code using `Bun.RedisClient` runs unchanged, persisted to SQLite.
-
-## Requirements
-
-- **[Bun](https://bun.sh) ≥ 1.1** (the `bun:sqlite` + `Bun.RedisClient` APIs).
-- That's the whole list. bundis is tested on **Bun 1.4.4**, and the maintenance
-  write guard needs ≥ 1.4.4 (on older Bun it is skipped). Pin your runtime to
-  ≥ 1.4.4 to run what the tests cover.
-
-## Install
-
-```bash
-bun add bundis                   # from npm
-bun add github:Munsunty/bundis   # or straight from GitHub
-```
+[Quick start](#quick-start) · [Performance](#performance) · [Compatibility](#compatibility) · [Configuration](#configuration) · [Operations](#operations) · [Testing](#testing)
 
 ## Quick start
 
-Three ways to run the server. All hand you a `redis://` URL for a stock
-`Bun.RedisClient` — pick by where you want the SQLite writer to live.
+```sh
+bun add bundis
+```
 
-### 1. In your process — `embedServer()`
-
-Zero IPC, instant startup. Shares your app's event loop (`bun:sqlite` is
-synchronous), so it's ideal for tests, scripts, and small apps.
+This guide covers bundis **0.6.0**. If you installed an earlier version, check its command and configuration support before using the examples below.
 
 ```ts
 import { RedisClient } from "bun";
 import { embedServer } from "bundis";
 
-const server = embedServer({ port: 6379, dbPath: "./data.db" });
-const client = new RedisClient(server.url); // the stock client, unmodified
+const server = embedServer({ port: 0, dbPath: "./data.db" });
+const client = new RedisClient(server.url);
 
-await client.set("user:1", "alice");
-await client.get("user:1"); // "alice"
-
-client.close();
-server.stop();
+try {
+  await client.set("session:42", "alice", "EX", 3600);
+  console.log(await client.get("session:42")); // "alice"
+  console.log(await client.incr("visits"));    // 1 on a new database
+} finally {
+  client.close();
+  server.stop();
+}
 ```
 
-### 2. A separate process — `spawnServer()`
+`port: 0` lets the OS choose a free port. Use `dbPath: ":memory:"` for isolated tests. In a long-running app, create one server on startup, reuse the client and run the cleanup on shutdown.
 
-Runs the server as its own Bun process and resolves once it's accepting
-connections. Isolates the SQLite writer (and any blocking work) from your app.
+### Choose where the server runs
+
+| Mode | When to use it | Shutdown |
+|---|---|---|
+| `embedServer()` | Tests, local development and single-process applications. SQLite calls share the app's event loop. | `server.stop()` |
+| `await spawnServer()` | A separate Bun process keeps synchronous database work off the app's event loop. | `await server.stop()` |
+| `bunx bundis` | Multiple Bun clients need one independently managed endpoint. | SIGINT or SIGTERM |
 
 ```ts
 import { RedisClient } from "bun";
 import { spawnServer } from "bundis";
 
-const server = await spawnServer({ port: 0, dbPath: "./data.db" }); // 0 = ephemeral
+const server = await spawnServer({ port: 0, dbPath: "./jobs.db" });
 const client = new RedisClient(server.url);
 
-await client.incr("hits");
-
-client.close();
-await server.stop(); // kills the child and waits for exit
+try {
+  await client.rpush("jobs", "send-receipt");
+  console.log(await client.lpop("jobs"));
+} finally {
+  client.close();
+  await server.stop();
+}
 ```
 
-### 3. A standalone daemon — CLI
-
-```bash
-bunx bundis --port 6379 --db ./data.db
+```sh
+bunx bundis --host 127.0.0.1 --port 6379 --db ./data.db
 ```
 
-stdout prints one machine-readable ready line
-(`{"event":"bundis:ready","host":"…","port":…}`); human logs go to stderr.
-Then connect from anywhere:
-
-```ts
-import { RedisClient } from "bun";
-const client = new RedisClient("redis://127.0.0.1:6379");
-await client.set("k", "v");
-await client.get("k"); // "v"
-```
-
-## Configuration
-
-Every option has a sensible internal default — none are required.
-
-| Option (`embed`/`spawn`) | CLI flag / env | Default | Meaning |
-|---|---|---|---|
-| `host` | `--host` / `REDIS_HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` to expose beyond loopback. |
-| `port` | `--port` / `REDIS_PORT` | `6379` | TCP port. `0` = ephemeral. |
-| `dbPath` | `--db` / `REDIS_DB_PATH` | `./data.db` | SQLite file. `":memory:"` for non-persistent. |
-| `password` | `--password` / `REDIS_PASSWORD` | none | Require `AUTH`. |
-| `maxMemoryMb` | `--max-memory-mb` / `REDIS_MAX_MEMORY_MB` | `256` | Overall budget: 50% SQLite page cache, 25% hot cache. |
-| `cacheMb` | `--cache-mb` / `REDIS_CACHE_MB` | `maxMemory/4` | Hot-cache byte ceiling. `0` disables it. |
-| `cacheIdleSec` | `--cache-idle` / `REDIS_CACHE_IDLE_SEC` | `300` | Hot-cache base time-to-idle. |
-| `reaperIntervalMs` | `--reaper` / `REDIS_REAPER_MS` | `100` | Active-expiry sweep interval. |
-| `maxClients` | `--max-clients` / `REDIS_MAX_CLIENTS` | `10000` | Connection cap. |
-| `maintenance` | `--maintenance` / `REDIS_MAINTENANCE` | `auto` | Background data cleanup ([below](#background-maintenance-worker-mode)): `auto` = on for file databases, off for `:memory:`; `off` opts out; `worker` forces it. |
-| `maint` | `--maint-<name> <value>` | — | Initial maintenance parameters (same names as `CONFIG SET`). |
-
-`spawnServer` also accepts `bunPath`, `readyTimeoutMs` and `cliPath` (see
-[bundling](#bundling-your-app)). The returned `url`
-already embeds the password when one is set.
-
-> 🔒 **Security defaults:** bundis binds to `127.0.0.1` by default. Before
-> setting `--host 0.0.0.0`, set a `--password` — an exposed, password-less cache
-> is an open door on your network. `spawnServer` passes the password to the
-> child via the environment, never via `ps`-visible argv.
-
-## Hot cache
-
-Reads are accelerated by an in-memory, write-through hot cache:
-
-- **Write-through:** every `SET` updates SQLite *and* the cache, so the next
-  `GET` is a hit — no cold first read.
-- **Adaptive idle eviction:** an entry's idle lifetime grows with how often it's
-  read (capped at 8×), and popularity decays each sweep — frequently-read keys
-  stay hot, one-off keys fall out.
-- **Bounded:** an LRU byte ceiling (`cacheMb`) keeps memory in check, so a
-  dataset larger than RAM still works (that's the point of the SQLite backend).
-- **Pure accelerator:** SQLite is always the source of truth. Durability and
-  restart semantics are unchanged; the cache is empty after a restart and
-  refills on use.
-
-Live stats (`cache_hits`, `cache_entries`, evictions, …) show up under
-`# Cache` in `INFO`. Set `cacheMb` / `REDIS_CACHE_MB` to `0` to turn it off.
+The CLI writes one JSON readiness event (`bundis:ready`) to stdout and logs to stderr. Connect to `redis://127.0.0.1:6379` for the example above.
 
 ## Performance
 
-Measured on Apple M5 (10 cores) · Bun 1.3.14 · file-backed WAL + hot cache on,
-the default production config. Full methodology and the before/after numbers
-are in [`PERFORMANCE.md`](./PERFORMANCE.md); reproduce with `bun run bench/run.ts`.
+Measured on 17 December 2026 with Bun 1.4.5 on an Apple M5 (10 cores, 24 GiB). Both modes ran the development source over loopback TCP with file-backed SQLite WAL and a 64 MiB hot cache.
 
-| Metric | Value |
+| Mode | GET hits/s | SET overwrites/s | Single GET p50 / p99 | Single SET p50 / p99 |
+|---|---:|---:|---:|---:|
+| `embedServer()` | 318,817 | 93,744 | 18.5 / 102.5 µs | 32.8 / 67.5 µs |
+| `spawnServer()` | 350,070 | 133,187 | 18.8 / 54.3 µs | 32.5 / 87.2 µs |
+
+G1 used 100,000 keys and 64-byte values. Throughput is the median of three 100,000-operation runs with up to 100 requests in flight. Single-request times come from a separate run of 20,000 sequential requests per command. In embedded mode the app and server share an event loop, so application load matters.
+
+Additional measurements with `spawnServer()`
+
+| Workload | Result |
+|---|---:|
+| GET, 16 KiB values, 32 requests in flight | 3,527 MB/s |
+| MSET, 100 keys per call | 339,252 keys/s |
+| Pub/Sub, 50 subscribers combined | 388,083 deliveries/s |
+| Process start through first GET, 100,000 keys, median of 5 starts | 20.2 ms |
+
+[Full results and methodology](./PERFORMANCE.md) · [Raw measurements](./bench/results.json)
+
+## Compatibility
+
+The [inventory test](https://github.com/Munsunty/bundis/blob/main/tests/contract/compatibility.test.ts) checks that all **203 command methods** on Bun 1.4.5 have a [server handler](./src/dispatcher.ts) and [argument count checks](./src/engine/arity.ts). The server recognizes **216 commands** in total. `getBuffer()` uses `GET`. Connection helpers and `send()` have no separate wire command. Coverage counts command names. Individual options, errors and return values can differ from Redis.
+
+| Area | Examples |
 |---|---|
-| GET throughput (hot working set, pipelined) | **~322k ops/s** (2.67× with cache vs without) |
-| SET throughput (write-through) | **~69k ops/s** |
-| GET latency, single op (p50 / p99) | **~30 µs / ~39 µs** |
-| 16 KB value GET bandwidth (cache hit) | **~3.3 GB/s** |
-| MSET bulk write (100 keys/call) | **~291k keys/s** |
-| Pub/Sub fan-out (50 subscribers) | **~462k msgs/s** |
-| Cold start (100k-key DB → first reply) | **~13 ms** |
+| Strings and keys | Conditional `SET`, `GETEX`, `MGET`, `MSET`, counters, `SCAN`, `COPY`, `RENAME`, `DUMP`, TTLs |
+| Hashes | `HSCAN`, `HSETEX`, `HGETEX`, `HGETDEL`, field expiration and persistence |
+| Lists, sets and sorted sets | Blocking pops and moves, unions, intersections, rank, score and lexicographic ranges, `SORT` |
+| Streams | `XADD`, `XREADGROUP`, pending entries, acknowledgements, claims and trimming |
+| Messaging and transactions | Channel, pattern and shard Pub/Sub, `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
+| Binary and analytics | `getBuffer()`, bitmaps, `BITFIELD`, `LCS`, GEO search, HyperLogLog |
+| Lua | `EVAL`, `EVALSHA`, `SCRIPT`, `FUNCTION`, `FCALL` |
+| Server | `HELLO`, `AUTH`, `SELECT`, `INFO`, `CLIENT`, `COMMAND`, `CONFIG`, `MAINT` |
 
-> Numbers are interface-compatibility benchmarks against a real `Bun.RedisClient`
-> over loopback TCP, not a claim of Redis-equal throughput. bundis targets the
-> "no separate Redis, data on disk, runs on Bun" niche.
+Use `send()` for commands without a dedicated method in Bun 1.4.5. For example, `await client.send("INCREX", ["hits", "EX", "60", "ENX"])` increments a counter and sets a 60-second expiry only if it has no expiry yet. Use separate connections for subscriptions, blocking reads and independent transactions. Blocked connections queue later commands in order, up to 8 MiB. The maximum finite blocking timeout is 2,147,483,647 ms.
 
-## Background maintenance (worker mode)
+### Limits to check before migrating
 
-Deleting data is synchronous in SQLite, and bundis serves every connection from
-one thread — so a big delete stalls everyone (a 1M-field hash takes ~2 s to
-`DEL`). Worker mode moves that work off the event loop. It is **on by default
-for file databases** (`maintenance: "auto"`); `:memory:` databases fall back
-to the plain path silently:
+- **Single instance.** No replication, Cluster, Sentinel, automatic failover or per-user ACLs. `WAIT` has zero replicas. `DEBUG` is disabled. `OBJECT` and `LASTSAVE` are approximations. Administrative commands support a subset of Redis options. Only `maint-*` settings change via `CONFIG SET`. Other settings can return `OK` without taking effect.
+- **Trusted scripts.** The JavaScript dependency `fengari-web` loads on demand. Each invocation uses a restricted Lua 5.3 state with `redis.call`, `redis.pcall`, `KEYS`, `ARGV` and basic `cjson`. Redis Lua 5.1 libraries, numeric behavior and flags can differ. A 1 MiB text limit and roughly 500,000 instructions per invocation do not isolate memory or limit time inside commands. Set `scripting: false` if clients are untrusted. The volatile cache holds up to 1,024 scripts. Stored functions persist in file databases.
+- **Large collections.** Each stream and its consumer groups share one SQLite blob, rewritten on mutation. Bound the length with `MAXLEN` or `XTRIM`. Some list edits, member scans, set operations and geo queries load the entire collection. Keyspace `SCAN` retains up to 4,096 cursor tokens per server.
+- **Data exchange.** `DUMP` emits binary Redis payloads. Bun 1.4.5 can decode that reply as text. Use a binary-safe reader for exports. Bundis has no general `RESTORE` command. Back up SQLite separately.
+
+## Configuration
+
+Pass options directly to `embedServer` and `spawnServer`. Both read `REDIS_PASSWORD` when `password` is omitted. The other environment variables apply to the CLI, where flags take precedence.
+
+| Option | CLI flag | Environment | Default | Purpose |
+|---|---|---|---|---|
+| `host` | `--host` | `REDIS_HOST` | `127.0.0.1` | Bind address. |
+| `port` | `--port` | `REDIS_PORT` | `6379` | TCP port. `0` picks a free one. |
+| `dbPath` | `--db` | `REDIS_DB_PATH` | `./data.db` | SQLite file or `:memory:`. |
+| `unix` | `--unix` | `BUNDIS_UNIX` | — | Absolute socket path. Disables TCP. |
+| `tls` | `--tls-cert`, `--tls-key` | `BUNDIS_TLS_CERT`, `BUNDIS_TLS_KEY` | — | PEM paths `{ certFile, keyFile }` for TCP or Unix sockets. |
+| `password` | `--password` | `REDIS_PASSWORD` | — | Shared password for `AUTH`. |
+| `databases` | `--databases` | `BUNDIS_DATABASES` | `1` | Logical databases, 1–1,024. |
+| `scripting` | `--scripting` | `BUNDIS_SCRIPTING` | `true` | Lua. CLI values are `on` and `off`. |
+| `maxMemoryMb` | `--max-memory-mb` | `REDIS_MAX_MEMORY_MB` | `256` | Budget in MiB. SQLite page cache uses 50%. |
+| `cacheMb` | `--cache-mb` | `REDIS_CACHE_MB` | `maxMemoryMb / 4` | Hot cache in MiB. `0` disables it. |
+| `cacheIdleSec` | `--cache-idle` | `REDIS_CACHE_IDLE_SEC` | `300` | Base idle time in seconds. |
+| `reaperIntervalMs` | `--reaper` | `REDIS_REAPER_MS` | `100` | Expiry sweep interval in ms. |
+| `maxClients` | `--max-clients` | `REDIS_MAX_CLIENTS` | `10000` | Concurrent connection limit. |
+| `maintenance` | `--maintenance` | `REDIS_MAINTENANCE` | `auto` | `auto` enables the worker for files. `worker` requires a file. `off` disables it. |
+| `maint` | `--maint-<name> <value>` | — | — | Initial worker settings. See Operations. |
+
+### Connections and logical databases
+
+The default endpoint listens on loopback. Restrict network and socket access. Configure TLS and a password for network connections. The returned `server.url` includes any password, so keep it out of logs. For a private certificate authority, supply the CA to the client's `tls` option.
+
+Existing files keep their single-DB key layout. Enable multiple logical databases on an **empty file** and reopen it with the same count. With `databases: 16`, use `new RedisClient(server.url + "/2")` on TCP or `await client.send("SELECT", ["2"])`. `FLUSHDB` clears the selected database and `FLUSHALL` clears every database. Channels and stored functions are shared.
+
+## Operations
+
+### Persistence and maintenance
+
+SQLite uses WAL and `synchronous=NORMAL`. Only one server can write each file. File databases use a maintenance worker by default. It reclaims expired and deleted rows, checkpoints the WAL and can return free pages to disk. A lock file (`<db>.lock`) protects worker-mode databases against a second server.
+
+**During maintenance, acknowledged writes can still be in memory.** Reads include those writes. A clean shutdown applies them to SQLite. A process crash before the flush can lose them. Set `maintenance: "off"` to write directly to SQLite and accept synchronous cleanup on the event loop. Keep backups of important data.
+
+The write-through hot cache accelerates string reads. It starts empty on restart, evicts entries by recency and adjusts idle lifetimes by access frequency. Check `INFO Cache` for entries, hits and evictions. The memory budget sizes caches and buffers. Total process memory may exceed that budget.
 
 ```ts
-embedServer({ dbPath: "./data.db" });                     // worker maintenance on
-embedServer({ dbPath: "./data.db", maintenance: "off" }); // opt out
-// CLI: bunx bundis --db ./data.db --maint-interval-sec 30
+await client.send("CONFIG", ["SET", "maint-flush-budget-ms", "2"]);
+await client.send("MAINT", ["RUN"]);
+console.log(await client.send("MAINT", ["STATUS"]));
 ```
 
-- **Lazy delete:** `DEL`/`UNLINK` of a hash/set/list/zset and `FLUSHALL` only
-  mark keys expired (O(1) per key). They are gone for clients immediately.
-- **Cycles:** a worker thread with its own SQLite connection reclaims expired
-  and deleted rows in small chunks, returns free pages to the filesystem
-  (`incremental_vacuum`) and checkpoints the WAL.
-- **No write stalls:** during a cycle (IDLE), writes are buffered in memory and
-  reads merge buffer + SQLite (WAL allows reading while the worker writes).
-  Only keys written during IDLE are buffered; cold data stays in SQLite. When
-  the worker finishes, the buffer is applied in small time-budgeted slices.
-- **Runtime control:** every knob is a `CONFIG SET` parameter:
+<details>
+<summary>Worker settings and troubleshooting</summary>
 
-| Parameter | Default | Meaning |
+| Parameter | Default | Purpose |
 |---|---|---|
-| `maint-enabled` | `yes` | Automatic cycles on/off (`MAINT RUN` still works). |
-| `maint-interval-sec` | `60` | Periodic cycle; `0` = off. |
-| `maint-expired-threshold` | `10000` | Start a cycle when this many expired/deleted keys await reclaim; `0` = off. |
-| `maint-max-run-ms` | `5000` | Time cap per worker run (leftovers resume next cycle). |
-| `maint-chunk-rows` | `2000` | Rows deleted per worker transaction. |
-| `maint-buffer-max-mb` | `64` | Write-buffer size that makes the worker stop early. |
-| `maint-flush-budget-ms` | `5` | Max event-loop time per buffer-apply slice. |
-| `maint-vacuum-step-pages` | `256` | Pages per `incremental_vacuum` step; `0` = no disk reclaim. |
-| `maint-maxkeys` / `maint-maxdisk-mb` | `0` | Limits that trigger a cycle (and eviction); `0` = off. |
-| `maint-eviction-policy` | `noeviction` | `volatile-ttl`: when over a limit, evict soonest-expiring TTL keys first. |
-| `maint-evict-batch` | `1000` | Max keys evicted per cycle. |
+| `maint-enabled` | `yes` | Run cycles automatically. `MAINT RUN` also works when disabled. |
+| `maint-interval-sec` | `60` | Periodic interval in seconds. `0` disables it. |
+| `maint-expired-threshold` | `10000` | Start at this many expired or deleted keys. `0` disables it. |
+| `maint-max-run-ms` | `5000` | Time budget per worker cycle. |
+| `maint-chunk-rows` | `2000` | Rows deleted per transaction. |
+| `maint-buffer-max-mb` | `64` | Request an early stop at this buffer size in MiB. |
+| `maint-flush-budget-ms` | `5` | Time budget per write-buffer flush step. |
+| `maint-vacuum-step-pages` | `256` | Pages per incremental vacuum. `0` disables reclaim. |
+| `maint-maxkeys` | `0` | Key count threshold. `0` disables it. |
+| `maint-maxdisk-mb` | `0` | Disk threshold in MiB. `0` disables it. |
+| `maint-eviction-policy` | `noeviction` | `volatile-ttl` evicts keys nearest expiry when over a threshold. |
+| `maint-evict-batch` | `1000` | Maximum evictions per cycle. |
 
-```ts
-await client.send("CONFIG", ["SET", "maint-flush-budget-ms", "2", "maint-chunk-rows", "5000"]);
-await client.send("MAINT", ["RUN"]);     // start a cycle now
-await client.send("MAINT", ["STATUS"]);  // same fields as INFO's "# Maintenance"
-```
+- File space reclamation needs `auto_vacuum=INCREMENTAL`. New worker-mode files use it automatically. Check `disk_auto_vacuum` in `INFO` before planning an offline `VACUUM` for an older file.
+- Deleting a collection marks it as expired. Reusing that key before cleanup may remove the old rows synchronously. `FLUSHALL` scales with the number of keys.
+- If the worker fails to start, `INFO` reports `maint_worker:failed` and the reason. Writes continue directly to SQLite.
 
-Trade-offs, stated plainly:
+</details>
 
-- **Durability during a cycle:** buffered writes live in memory until applied.
-  A clean stop (`stop()`, SIGTERM/SIGINT) applies them first; a hard crash
-  during a cycle loses them.
-- **Single writer via lock file:** the worker needs a second connection, so
-  SQLite's exclusive locking is off and `<db>.lock` (holding the pid) keeps
-  other bundis processes out. A stale lock from a dead process is taken over.
-- Disk reclaim needs `auto_vacuum = INCREMENTAL`, which worker mode sets on
-  **new** database files; existing files need one offline `VACUUM` after
-  `PRAGMA auto_vacuum = INCREMENTAL` (check `disk_auto_vacuum` in `INFO`).
-- Rewriting a deleted big key before a cycle reclaims it (e.g. `DEL big` then
-  `HSET big …`) still purges the old rows inline.
-- `FLUSHALL` is O(number of keys) (~0.5 µs/key), no longer O(rows).
-- `:memory:` databases can't use worker mode (the worker can't share them);
-  `auto` turns it off for them.
-- If the worker thread cannot start, maintenance disables itself
-  (`maint_worker:failed` and the reason in `INFO`); writes keep going straight
-  to SQLite and no cycle is ever started without a live worker.
+### Bundling
 
-## Bundling your app
-
-bundis ships TypeScript source, so it goes through your bundler like your own
-code:
-
-- **Worker maintenance works in bundles** (`bun build`, also minified): the
-  worker starts from a Blob URL built from its own function source, not from
-  a file path.
-- **`spawnServer` needs bundis's CLI on disk.** A bundle no longer has it, so
-  `spawnServer` throws `bundis CLI not found … pass cliPath`. Pass
-  `cliPath: "node_modules/bundis/src/cli.ts"` (an installed copy), or use
-  `embedServer` / the `bunx bundis` daemon instead.
-- Your `tsc` type-checks bundis's sources too (`skipLibCheck` covers only
-  `.d.ts`). bundis compiles under the default libs (including DOM) and with
-  older `@types/bun` (checked down to 1.4.0); `bun run typecheck` checks both
-  the Bun-only and the DOM lib configuration.
-
-## Supported commands
-
-The server doesn't distinguish "dedicated method" from `client.send(...)` — every
-command arrives as the same RESP array. Coverage grows by adding dispatch cases.
-
-- **Handshake / connection:** HELLO, AUTH, PING, SELECT, INFO, QUIT, CLIENT, ECHO, RESET
-- **String / numeric:** SET (EX/PX/EXAT/PXAT/NX/XX/KEEPTTL/GET), GET, GETSET,
-  GETDEL, APPEND, STRLEN, DEL/UNLINK, EXISTS, INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT
-- **Multi-key:** MGET, MSET, MSETNX, SETEX, PSETEX, SETNX
-- **Expiry:** EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT (with NX/XX/GT/LT), TTL, PTTL, PERSIST
-- **Hash:** HSET, HMSET, HSETNX, HGET, HMGET, HGETALL, HDEL, HEXISTS, HKEYS,
-  HVALS, HLEN, HINCRBY, HINCRBYFLOAT
-- **Set:** SADD, SREM, SISMEMBER, SMEMBERS, SCARD, SRANDMEMBER, SPOP
-- **List:** LPUSH, RPUSH, LPOP, RPOP (with count), LRANGE, LLEN, LINDEX
-- **Sorted set:** ZADD, ZRANGE, ZREVRANGE, ZRANGEBYSCORE (with WITHSCORES/LIMIT),
-  ZSCORE, ZRANK, ZCARD, ZREM
-- **Pub/Sub:** SUBSCRIBE, UNSUBSCRIBE, PSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB
-- **Transactions:** MULTI, EXEC, DISCARD, WATCH, UNWATCH
-- **Server / admin:** TYPE, DBSIZE, FLUSHDB, FLUSHALL, CONFIG GET/SET, COMMAND,
-  MAINT RUN/STATUS (worker mode)
-
-`getBuffer()` is binary-safe (values are stored as BLOBs), `EXISTS`/`SISMEMBER`
-coerce to booleans, zset scores reply as RESP3 doubles, and pub/sub delivers
-RESP3 push frames — the response-type contract a stock client expects.
-
-## Not in scope
-
-By design (see [`CLAUDE.md`](./CLAUDE.md), the design SSOT):
-
-- **Any runtime other than Bun**, and **any client other than `Bun.RedisClient`.**
-- Redis Cluster / Sentinel (the client doesn't support them either).
-- Multi-process sharing of one `.db` file, HA, or automatic failover —
-  single-writer is an enforced assumption.
-- Lua scripting (`EVAL`/`SCRIPT`).
+Bundis ships TypeScript source. Embedded maintenance works in minified `bun build` output. `spawnServer` needs its CLI on disk. In a bundle, set `cliPath: "node_modules/bundis/src/cli.ts"` to point to an installed copy. `bunPath` and `readyTimeoutMs` select the Bun executable and the startup timeout (default 10 seconds).
 
 ## Testing
 
-```bash
-bun test            # unit (no network) + contract (real TCP, stock client)
-bun run test:worker # contract suite again, in worker maintenance mode under churn
-bun run typecheck   # tsc --noEmit, strict
+From a repository checkout, install dependencies and run the local checks. The test suite uses temporary databases and real Bun clients.
+
+```sh
+bun install
+REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file test
+REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file run test:worker
+bun run typecheck
 ```
 
-`test:worker` gives every contract-test server a file database and keeps
-maintenance cycles running back to back, so commands land while writes are
-buffered, applied or written straight through. A runtime write guard
-(`Statement.readonly`, Bun ≥ 1.4.4) makes any SQLite write on the main
-connection during buffering fail loudly instead of stalling or diverging.
+The optional differential suite uses a disposable Redis 8.2 instance. It writes prefixed keys, runs Lua, publishes a message, restores binary dumps and removes its keys. `REDIS_URL` is a fallback when `BUNDIS_TEST_REDIS_URL` is unset.
 
-Contract tests boot the server on an ephemeral port and drive it with a genuine
-`Bun.RedisClient`, asserting on the **JS values it returns** — the only honest
-proof of wire compatibility. Set `REDIS_URL` to additionally run a differential
-test that replays the same commands against a real Redis and compares results.
-
-## Project layout
-
+```sh
+BUNDIS_TEST_REDIS_URL=redis://127.0.0.1:6379 BUNDIS_TEST_REDIS8=1 \
+  bun --no-env-file test tests/contract/differential.test.ts
 ```
-src/
-  index.ts        public API (embedServer / spawnServer / startServer)
-  cli.ts          standalone daemon entry (bunx bundis)
-  launch.ts       embed / spawn launchers
-  server.ts       L1 transport (Bun.listen)
-  resp/           L2 RESP3 parser + serializer
-  connection.ts   L3 per-connection state machine
-  dispatcher.ts   L4 command routing table
-  commands/       L5 command semantics
-  storage/        L6 StorageEngine + SqliteStorage (WAL) + HotCacheStorage
-                  + OverlayStorage (write buffer for worker maintenance)
-  sidecar/        L7 ExpiryReaper, PubSubHub, WatchRegistry, MemoryGuard,
-                  Maintenance (+ maint-worker thread, lock file)
-tests/
-  unit/           modules in isolation (no network)
-  contract/       stock Bun.RedisClient over real TCP
-bench/            benchmark harness + methodology (PLAN.md)
-```
+
+The Redis 8.2.3 comparison covers 190 successful requests, 11 rejected requests and eight checks on restored data. The TLS test generates a temporary certificate when OpenSSL is available.
 
 ## License
 
 [MIT](./LICENSE) © Munsunty
-
----
-
-<div align="center">
-<sub>Built with 🥟 Bun. Runs on Bun. Only Bun.</sub>
-</div>

@@ -23,6 +23,12 @@ export function set(ctx: CommandContext): Reply {
   let i = 2;
   while (ctx.argOpt(i) !== undefined) {
     const o = ctx.upper(i);
+    if ((o === "NX" || o === "XX") && opts.mode && opts.mode !== o) throw Errors.syntax();
+    if (
+      ["EX", "PX", "PXAT", "EXAT", "KEEPTTL"].includes(o) &&
+      (opts.keepTtl || opts.expireAtMs !== undefined)
+    )
+      throw Errors.syntax();
     switch (o) {
       case "EX": {
         const sec = Number(ctx.int(i + 1));
@@ -67,6 +73,12 @@ export function set(ctx: CommandContext): Reply {
     }
   }
 
+  if (
+    opts.expireAtMs !== undefined &&
+    opts.expireAtMs !== null &&
+    (opts.expireAtMs <= 0 || !Number.isSafeInteger(opts.expireAtMs))
+  )
+    throw Errors.invalidExpire("set");
   if (wantGet) {
     // GET option returns the old value whether or not the write happened; it
     // needs read-then-write atomicity, so the cache fill is suppressed inside

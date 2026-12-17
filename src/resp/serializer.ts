@@ -67,14 +67,14 @@ export class RespWriter {
     switch (reply.t) {
       case "simple":
         this.#byte(43); // '+'
-        this.#utf8(reply.v);
+        this.#utf8(reply.v.replace(/[\r\n]/g, " "));
         this.#crlf();
         return;
       case "error":
         this.#byte(45); // '-'
-        this.#utf8(reply.code);
+        this.#utf8(reply.code.replace(/[\r\n]/g, " "));
         this.#byte(32); // ' '
-        this.#utf8(reply.msg);
+        this.#utf8(reply.msg.replace(/[\r\n]/g, " "));
         this.#crlf();
         return;
       case "int":

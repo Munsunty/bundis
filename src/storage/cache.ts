@@ -25,13 +25,7 @@
  *   expired key never serves from cache.
  */
 
-import type {
-  RedisType,
-  ScoreBound,
-  SetOptions,
-  StorageEngine,
-  ZAddOptions,
-} from "./types";
+import type { RedisType, ScoreBound, SetOptions, StorageEngine, ZAddOptions } from "./types";
 
 interface CacheEntry {
   value: Uint8Array;
@@ -152,7 +146,7 @@ export class HotCacheStorage implements StorageEngine {
     const result = this.inner.kvSet(key, value, now, opts);
     // onWrite already invalidated any stale entry; cache the committed value.
     // A "noop" (NX/XX guard) fires no onWrite, so the old entry stays valid.
-    if (result === "set" && !this.#inTxn) {
+    if (result === "set" && !opts?.stream && !this.#inTxn) {
       // The committed expiry is known from the options for every case except
       // KEEPTTL, so only that case pays a TTL read-back. A write that carried
       // an already-past expiry is never cached — its row reads as expired in
@@ -238,6 +232,33 @@ export class HotCacheStorage implements StorageEngine {
   }
   persist(key: Uint8Array, now: number): boolean {
     return this.inner.persist(key, now);
+  }
+  keysAfter(after: Uint8Array | null, limit: number, now: number) {
+    return this.inner.keysAfter(after, limit, now);
+  }
+  streamGet(key: Uint8Array, now: number) {
+    return this.inner.streamGet(key, now);
+  }
+  fieldTime(key: Uint8Array, field: Uint8Array, now: number) {
+    return this.inner.fieldTime(key, field, now);
+  }
+  setFieldTime(key: Uint8Array, field: Uint8Array, at: number | null, now: number) {
+    this.inner.setFieldTime(key, field, at, now);
+  }
+  keyspace(now: number, count: number) {
+    return this.inner.keyspace(now, count);
+  }
+  deadlines(until: number) {
+    return this.inner.deadlines(until);
+  }
+  libraries() {
+    return this.inner.libraries();
+  }
+  saveLibraries(sources: string[]) {
+    this.inner.saveLibraries(sources);
+  }
+  nextDeadline() {
+    return this.inner.nextDeadline();
   }
   dbsize(now: number): number {
     return this.inner.dbsize(now);

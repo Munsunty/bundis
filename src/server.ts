@@ -7,7 +7,9 @@
  * `socket.data`. Backpressure is handled via the `drain` callback.
  */
 
-import type { Socket, TCPSocketListener } from "bun";
+import { database } from "./storage/databases";
+import type { Socket, TCPSocketListener, UnixSocketListener, SocketHandler } from "bun";
+import { Waiters } from "./sidecar/waiters";
 import { Connection } from "./connection";
 import { dispatch } from "./dispatcher";
 import { ProtocolError } from "./resp/parser";
@@ -25,18 +27,7 @@ import { acquireDbLock, assertDbUnlocked } from "./sidecar/lockfile";
 import type { ServerConfig } from "./config";
 import type { ServerContext } from "./engine/context";
 
-/** Commands that mutate storage (drive the group-commit batching decision). */
-const WRITE_COMMANDS = new Set([
-  "SET", "GETSET", "GETDEL", "APPEND", "DEL", "UNLINK",
-  "INCR", "DECR", "INCRBY", "DECRBY", "INCRBYFLOAT",
-  "MSET", "MSETNX", "SETEX", "PSETEX", "SETNX",
-  "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST",
-  "HSET", "HMSET", "HSETNX", "HDEL", "HINCRBY", "HINCRBYFLOAT",
-  "SADD", "SREM", "SPOP",
-  "LPUSH", "RPUSH", "LPOP", "RPOP",
-  "ZADD", "ZREM",
-  "FLUSHDB", "FLUSHALL",
-]);
+import { writes as WRITE_COMMANDS } from "./engine/arity";
 
 export interface RunningServer {
   /** Actual bound port (resolves `port: 0` used by tests). */
@@ -48,7 +39,21 @@ export interface RunningServer {
 }
 
 export function startServer(config: ServerConfig): RunningServer {
+  const count = config.databases ?? 1;
+  if (!Number.isInteger(count) || count < 1 || count > 1024)
+    throw new Error("databases must be an integer between 1 and 1024");
+  if (config.unix && !config.unix.startsWith("/")) throw new Error("Unix socket path must be absolute");
+  const tls = config.tls
+    ? { cert: Bun.file(config.tls.certFile), key: Bun.file(config.tls.keyFile) }
+    : undefined;
   const watch = new WatchRegistry();
+  const clients = new Set<Connection>();
+  const waiters = new Waiters((c, cmd) => {
+    if (!clients.has(c)) return;
+    const now = Date.now();
+    expireFields(now);
+    dispatch(c, cmd, ctx, now);
+  });
   const fileDb = config.dbPath !== ":memory:" && config.dbPath !== "";
   const mode = config.maintenance ?? "auto";
   if (mode === "worker" && !fileDb) {
@@ -70,6 +75,7 @@ export function startServer(config: ServerConfig): RunningServer {
   let sqlite: SqliteStorage;
   try {
     sqlite = new SqliteStorage(config.dbPath, {
+      databases: count,
       onWrite: (key) => {
         // Applying the IDLE buffer only converges SQLite to the merged view
         // that WATCH versions and the hot cache already reflect (both were
@@ -78,6 +84,7 @@ export function startServer(config: ServerConfig): RunningServer {
         // during maintenance from the write-through cache.
         if (overlay?.applying) return;
         watch.bump(key);
+        waiters.notify(key);
         cache?.invalidate(key); // every mutation evicts its stale cache entry
       },
       onFlushAll: () => {
@@ -97,6 +104,7 @@ export function startServer(config: ServerConfig): RunningServer {
         {
           onWrite: (key) => {
             watch.bump(key);
+            waiters.notify(key);
             cache?.invalidate(key);
           },
           onFlushAll: () => {
@@ -127,100 +135,140 @@ export function startServer(config: ServerConfig): RunningServer {
         }))
       : engine;
   const hub = new PubSubHub();
-  const ctx: ServerContext = { storage, hub, watch, config, maintenance };
+  const databases =
+    count === 1 ? [storage] : Array.from({ length: count }, (_, i) => database(storage, i));
+  const ctx: ServerContext = {
+    databases,
+    storage,
+    hub,
+    watch,
+    config,
+    maintenance,
+    clients,
+    waiters,
+    trackIdle: false,
+    access: new Map(),
+    started: Date.now(),
+    get port(): number {
+      return "port" in listener ? (listener.port ?? 0) : 0;
+    },
+    nextFieldExpiry: storage.nextDeadline(),
+  };
+  function expireFields(now: number) {
+    if (ctx.nextFieldExpiry > now) return;
+    storage.withTransaction(() => {
+      for (const { key, field } of storage.deadlines(now)) {
+        if (storage.typeOf(key, now) === "hash") storage.hDel(key, [field], now);
+      }
+    });
+    ctx.nextFieldExpiry = storage.nextDeadline();
+  }
 
-  const reaper = new ExpiryReaper(storage, config.reaperIntervalMs);
+  const reaper = new ExpiryReaper(storage, config.reaperIntervalMs, expireFields);
   reaper.start();
   maintenance?.start();
 
   // Aggregate buffer ceiling across all connections (inbound parser + outbound
   // backpressure), independent of per-connection caps.
   const guard = new MemoryGuard(config.maxMemoryBytes);
-  let liveClients = 0;
-  const listener: TCPSocketListener<Connection> = Bun.listen<Connection>({
-    hostname: config.host,
-    port: config.port,
-    socket: {
-      open(socket: Socket<Connection>) {
-        if (liveClients >= config.maxClients) {
-          socket.write("-ERR max number of clients reached\r\n");
-          socket.end();
-          return; // socket.data stays unset; close() skips it
-        }
-        liveClients++;
-        // Nagle interacts badly with small request/reply round-trips.
-        (socket as unknown as { setNoDelay?: (on: boolean) => void }).setNoDelay?.(true);
-        socket.data = new Connection(socket, guard);
-      },
-      data(socket: Socket<Connection>, chunk: Buffer) {
-        const conn = socket.data;
-        // Cork: coalesce every reply from this batch into one socket.write.
-        conn.cork();
-        let fatal = false;
-        try {
-          const before = conn.parser.bufferedBytes;
-          conn.parser.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-          const commands = conn.parser.drain();
-          // Account the net change in the inbound buffer against the global cap.
-          guard.add(conn.parser.bufferedBytes - before);
-          if (guard.overLimit) throw new ProtocolError("server memory limit reached");
-          const now = Date.now();
-          let writes = 0;
-          for (const c of commands) if (WRITE_COMMANDS.has(c.name)) writes++;
-          if (writes > 1) {
-            // Group commit: one WAL commit for the whole pipelined batch.
-            // dispatch() never throws (errors become RESP replies), so the
-            // transaction always commits; replies flush after (uncork below).
-            // (Through the overlay: while it buffers, nothing hits SQLite.)
-            engine.withTransaction(() => {
-              for (const command of commands) dispatch(conn, command, ctx, now);
-            });
-          } else {
-            for (const command of commands) dispatch(conn, command, ctx, now);
-          }
-        } catch (err) {
-          if (err instanceof ProtocolError) {
-            conn.send(R.error("ERR", `Protocol error: ${err.message}`));
-          } else {
-            // Contain the blast radius to this connection — one bad socket
-            // must never take down the whole server.
-            console.error(`bundis: connection #${conn.id} error:`, err);
-            conn.send(R.error("ERR", "internal error"));
-          }
-          guard.sub(conn.parser.bufferedBytes); // releasing this connection's inbound bytes
-          fatal = true;
-        } finally {
-          conn.uncork(); // flush replies (incl. any error) in arrival order
-        }
-        if (fatal) socket.end();
-      },
-      drain(socket: Socket<Connection>) {
-        socket.data?.flush();
-      },
-      close(socket: Socket<Connection>) {
-        const conn = socket.data;
-        if (conn) {
-          liveClients--;
-          guard.sub(conn.parser.bufferedBytes); // release inbound bytes (markClosed releases outbound)
-          conn.markClosed();
-          hub.drop(conn);
-          if (conn.watch) {
-            releaseSnapshot(watch, conn.watch); // refcounted registry interest
-            conn.watch = null;
-          }
-        }
-      },
-      error(socket: Socket<Connection>) {
-        socket.data?.markClosed();
-      },
-    },
-  });
 
+  const socket: SocketHandler<Connection> = {
+    open(socket: Socket<Connection>) {
+      if (clients.size >= config.maxClients) {
+        socket.write("-ERR max number of clients reached\r\n");
+        socket.end();
+        return; // socket.data stays unset; close() skips it
+      }
+      // Nagle interacts badly with small request/reply round-trips.
+      (socket as unknown as { setNoDelay?: (on: boolean) => void }).setNoDelay?.(true);
+      socket.data = new Connection(socket, guard);
+      clients.add(socket.data);
+    },
+    data(socket: Socket<Connection>, chunk: Buffer) {
+      const conn = socket.data;
+      // Cork: coalesce every reply from this batch into one socket.write.
+      conn.cork();
+      let fatal = false;
+      try {
+        const before = conn.parser.bufferedBytes;
+        conn.parser.push(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+        const commands = conn.parser.drain();
+        // Account the net change in the inbound buffer against the global cap.
+        guard.add(conn.parser.bufferedBytes - before);
+        if (guard.overLimit) throw new ProtocolError("server memory limit reached");
+        const now = Date.now();
+        expireFields(now);
+        let writes = 0;
+        for (const c of commands) if (WRITE_COMMANDS.has(c.name)) writes++;
+        if (writes > 1) {
+          // Group commit: one WAL commit for the whole pipelined batch.
+          // dispatch() never throws (errors become RESP replies), so the
+          // transaction always commits; replies flush after (uncork below).
+          // (Through the overlay: while it buffers, nothing hits SQLite.)
+          engine.withTransaction(() => {
+            for (const command of commands) dispatch(conn, command, ctx, now);
+          });
+        } else {
+          for (const command of commands) dispatch(conn, command, ctx, now);
+        }
+      } catch (err) {
+        if (err instanceof ProtocolError) {
+          conn.send(R.error("ERR", `Protocol error: ${err.message}`));
+        } else {
+          // Contain the blast radius to this connection — one bad socket
+          // must never take down the whole server.
+          console.error(`bundis: connection #${conn.id} error:`, err);
+          conn.send(R.error("ERR", "internal error"));
+        }
+        guard.sub(conn.parser.bufferedBytes); // releasing this connection's inbound bytes
+        fatal = true;
+      } finally {
+        conn.uncork(); // flush replies (incl. any error) in arrival order
+      }
+      if (fatal) socket.end();
+    },
+    drain(socket: Socket<Connection>) {
+      socket.data?.flush();
+    },
+    close(socket: Socket<Connection>) {
+      const conn = socket.data;
+      if (conn) {
+        clients.delete(conn);
+        waiters.drop(conn);
+        guard.sub(conn.parser.bufferedBytes); // release inbound bytes (markClosed releases outbound)
+        conn.markClosed();
+        hub.drop(conn);
+        if (conn.watch) {
+          releaseSnapshot(watch, conn.watch); // refcounted registry interest
+          conn.watch = null;
+        }
+      }
+    },
+    error(socket: Socket<Connection>) {
+      socket.data?.markClosed();
+    },
+  };
+  let listener: TCPSocketListener<Connection> | UnixSocketListener<Connection>;
+  try {
+    listener = config.unix
+      ? Bun.listen<Connection>({ unix: config.unix, tls, socket })
+      : Bun.listen<Connection>({ hostname: config.host, port: config.port, tls, socket });
+  } catch (error) {
+    reaper.stop();
+    maintenance?.shutdown();
+    storage.close();
+    releaseLock?.();
+    throw error;
+  }
+  let stopped = false;
   return {
-    port: listener.port,
-    hostname: listener.hostname,
+    port: "port" in listener ? (listener.port ?? 0) : 0,
+    hostname: "hostname" in listener ? (listener.hostname ?? config.host) : config.host,
     server: ctx,
     stop() {
+      if (stopped) return;
+      stopped = true;
+      waiters.close();
       reaper.stop();
       listener.stop(true);
       // Drains the IDLE write buffer into SQLite before the file closes.

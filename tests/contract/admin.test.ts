@@ -52,7 +52,10 @@ describe("admin commands", () => {
   });
 
   test("COMMAND COUNT > 0, COMMAND tolerated", async () => {
-    expect(await h.client.send("COMMAND", [])).toEqual([]);
+    const commands = await h.client.send("COMMAND", []);
+    expect(commands.length).toBe(await h.client.send("COMMAND", ["COUNT"]));
+    expect(await h.client.send("COMMAND", ["GETKEYS", "MSET", "a", "1", "b", "2"])).toEqual(["a", "b"]);
+    expect((await h.client.send("COMMAND", ["INFO", "get", "missing"]))[1]).toBeNull();
     expect((await h.client.send("COMMAND", ["COUNT"])) as number).toBeGreaterThan(50);
   });
 });

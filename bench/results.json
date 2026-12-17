@@ -1,22 +1,492 @@
 {
   "meta": {
-    "date": "2026-06-10T04:25:35.419Z",
+    "date": "2026-12-17T09:03:03.739Z",
     "quick": false,
-    "durationSec": 32,
-    "bun": "1.3.14",
-    "platform": "darwin 25.5.0",
+    "durationSec": 124,
+    "bun": "1.4.5",
+    "packageVersion": "0.5.1",
+    "platform": "darwin 27.0.0",
     "cpu": "Apple M5",
     "cores": 10,
     "memGB": 24,
-    "commit": "1b62336",
+    "commit": "2ec7368",
+    "modified": true,
     "config": {
-      "serverMode": "spawnServer (separate process); embed only in G1",
-      "db": "file-backed WAL in tmpdir (fresh per case); :memory: only in E1 ceiling leg",
+      "serverMode": "spawnServer except G1 (both modes) and G2 (embedServer)",
+      "maintenance": "auto (worker on file databases)",
+      "cacheMb": "64 unless a case overrides",
+      "db": "file-backed WAL in tmpdir (temporary files); :memory: only in E1 ceiling leg",
       "client": "stock Bun.RedisClient, autoReconnect off",
       "reaperIntervalMs": "100 (default) unless a case overrides"
     }
   },
   "cases": [
+    {
+      "id": "A1",
+      "name": "SET 64B overwrite service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 33,
+        "p95us": 43.7,
+        "p99us": 102,
+        "maxUs": 8532.7,
+        "meanUs": 35.8
+      }
+    },
+    {
+      "id": "A2",
+      "name": "GET hit service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 18.6,
+        "p95us": 27,
+        "p99us": 59.4,
+        "maxUs": 3847.1,
+        "meanUs": 20.5
+      }
+    },
+    {
+      "id": "A3",
+      "name": "GET miss service time (= meta-lookup path)",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 24.6,
+        "p95us": 32,
+        "p99us": 66.5,
+        "maxUs": 10264.9,
+        "meanUs": 27
+      }
+    },
+    {
+      "id": "A4",
+      "name": "INCR service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 37.4,
+        "p95us": 48.8,
+        "p99us": 116.5,
+        "maxUs": 3923.2,
+        "meanUs": 41.1
+      }
+    },
+    {
+      "id": "A6",
+      "name": "DEL service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 53.1,
+        "p95us": 72.6,
+        "p99us": 187.1,
+        "maxUs": 3734.6,
+        "meanUs": 60.2
+      }
+    },
+    {
+      "id": "A7",
+      "name": "HSET / HGET service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "hset": {
+          "n": 50000,
+          "p50us": 38.8,
+          "p95us": 58.8,
+          "p99us": 143.1,
+          "maxUs": 3437.6,
+          "meanUs": 44.6
+        },
+        "hget": {
+          "n": 50000,
+          "p50us": 25.6,
+          "p95us": 36.7,
+          "p99us": 81.8,
+          "maxUs": 4197.3,
+          "meanUs": 27.8
+        }
+      }
+    },
+    {
+      "id": "A8",
+      "name": "SADD / SISMEMBER service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "sadd": {
+          "n": 50000,
+          "p50us": 36.1,
+          "p95us": 51.8,
+          "p99us": 123.8,
+          "maxUs": 3460.4,
+          "meanUs": 40.7
+        },
+        "sismember": {
+          "n": 50000,
+          "p50us": 26,
+          "p95us": 31.9,
+          "p99us": 51.8,
+          "maxUs": 1848.6,
+          "meanUs": 27
+        }
+      }
+    },
+    {
+      "id": "A9",
+      "name": "EXPIRE service time",
+      "params": {
+        "n": 50000
+      },
+      "metrics": {
+        "n": 50000,
+        "p50us": 37.3,
+        "p95us": 48.8,
+        "p99us": 86.8,
+        "maxUs": 3609.4,
+        "meanUs": 41.3
+      }
+    },
+    {
+      "id": "B1",
+      "name": "SET overwrite throughput",
+      "params": {
+        "total": 100000,
+        "depth": 100
+      },
+      "metrics": {
+        "opsPerSec": 140026,
+        "repeats": [
+          139481,
+          140026,
+          142326
+        ],
+        "depth": 100,
+        "total": 100000
+      }
+    },
+    {
+      "id": "B1b",
+      "name": "SET unique-insert throughput",
+      "params": {
+        "total": 100000,
+        "depth": 100
+      },
+      "metrics": {
+        "opsPerSec": 160897,
+        "repeats": [
+          162898,
+          160897,
+          114243
+        ],
+        "depth": 100,
+        "total": 100000
+      }
+    },
+    {
+      "id": "B2",
+      "name": "GET throughput",
+      "params": {
+        "total": 100000,
+        "depth": 100
+      },
+      "metrics": {
+        "opsPerSec": 375698,
+        "repeats": [
+          33037,
+          401266,
+          375698
+        ],
+        "depth": 100,
+        "total": 100000,
+        "cpu": {
+          "benchCpuPct": 19,
+          "serverCpuPct": 95
+        }
+      }
+    },
+    {
+      "id": "B3",
+      "name": "INCR throughput",
+      "params": {
+        "total": 100000,
+        "depth": 100
+      },
+      "metrics": {
+        "opsPerSec": 123055,
+        "repeats": [
+          120165,
+          123055,
+          130587
+        ],
+        "depth": 100,
+        "total": 100000
+      }
+    },
+    {
+      "id": "B4",
+      "name": "MGET(10) throughput",
+      "params": {
+        "calls": 10000,
+        "depth": 50
+      },
+      "metrics": {
+        "opsPerSec": 185627,
+        "repeats": [
+          171497,
+          189306,
+          185627
+        ],
+        "depth": 50,
+        "total": 10000,
+        "keysPerSec": 1856270
+      }
+    },
+    {
+      "id": "B5",
+      "name": "GET throughput vs pipeline depth",
+      "params": {
+        "depths": [
+          1,
+          10,
+          100,
+          1000
+        ]
+      },
+      "metrics": {
+        "depth1": 49815,
+        "depth10": 285833,
+        "depth100": 368167,
+        "depth1000": 408392
+      }
+    },
+    {
+      "id": "C1",
+      "name": "SET/GET vs payload size",
+      "params": {
+        "sizes": [
+          1024,
+          16384,
+          262144
+        ]
+      },
+      "metrics": {
+        "1024B": {
+          "setOpsPerSec": 83250,
+          "setMBps": 85,
+          "getOpsPerSec": 370067,
+          "getMBps": 379,
+          "cpu": {
+            "benchCpuPct": 24,
+            "serverCpuPct": 95
+          }
+        },
+        "16384B": {
+          "setOpsPerSec": 26656,
+          "setMBps": 437,
+          "getOpsPerSec": 215270,
+          "getMBps": 3527,
+          "cpu": {
+            "benchCpuPct": 15,
+            "serverCpuPct": 94
+          }
+        },
+        "262144B": {
+          "setOpsPerSec": 1698,
+          "setMBps": 445,
+          "getOpsPerSec": 2729,
+          "getMBps": 715,
+          "cpu": {
+            "benchCpuPct": 22,
+            "serverCpuPct": 102
+          },
+          "getDepth1OpsPerSec": 2110
+        }
+      }
+    },
+    {
+      "id": "D1",
+      "name": "GET throughput vs client count",
+      "params": {
+        "total": 96000
+      },
+      "metrics": {
+        "clients1": {
+          "opsPerSec": 387320,
+          "depthPerClient": 128,
+          "cpu": {
+            "benchCpuPct": 75,
+            "serverCpuPct": 104
+          }
+        },
+        "clients4": {
+          "opsPerSec": 402967,
+          "depthPerClient": 32,
+          "cpu": {
+            "benchCpuPct": 67,
+            "serverCpuPct": 72
+          }
+        },
+        "clients16": {
+          "opsPerSec": 380137,
+          "depthPerClient": 8,
+          "cpu": {
+            "benchCpuPct": 72,
+            "serverCpuPct": 82
+          }
+        },
+        "clients64": {
+          "opsPerSec": 277656,
+          "depthPerClient": 2,
+          "cpu": {
+            "benchCpuPct": 76,
+            "serverCpuPct": 82
+          }
+        }
+      }
+    },
+    {
+      "id": "D2",
+      "name": "mixed GET/SET, 16 clients",
+      "params": {
+        "total": 96000,
+        "mixes": [
+          "80/20",
+          "50/50",
+          "20/80"
+        ]
+      },
+      "metrics": {
+        "read80": 282736,
+        "read50": 172751,
+        "read20": 122665
+      }
+    },
+    {
+      "id": "E1",
+      "name": "file WAL (headline config) vs :memory: ceiling",
+      "params": {
+        "total": 50000,
+        "depth": 100
+      },
+      "metrics": {
+        "fileWal": {
+          "setOpsPerSec": 143705,
+          "getOpsPerSec": 404359
+        },
+        "memory": {
+          "setOpsPerSec": 258073,
+          "getOpsPerSec": 392680
+        }
+      }
+    },
+    {
+      "id": "E2",
+      "name": "random GET vs keyspace size",
+      "params": {
+        "total": 50000,
+        "depth": 100
+      },
+      "metrics": {
+        "keys1000": 402439,
+        "keys100000": 363310
+      }
+    },
+    {
+      "id": "E3",
+      "name": "cold start with 100k-key file DB",
+      "params": {
+        "keys": 100000,
+        "repeats": 5,
+        "note": "fresh file copy per repeat"
+      },
+      "metrics": {
+        "spawnToFirstGetMedianMs": 20.2,
+        "spawnToReadyMedianMs": 17.9,
+        "connectFirstGetMedianMs": 2.4,
+        "readyMsSamples": [
+          20.5,
+          17.9,
+          17.9,
+          16.4,
+          16.1
+        ],
+        "firstGetMsSamples": [
+          2.8,
+          2.3,
+          2.4,
+          2.3,
+          2.6
+        ]
+      }
+    },
+    {
+      "id": "E4",
+      "name": "sustained unique-insert on file WAL (checkpoint visibility)",
+      "params": {
+        "totalKeys": 200000,
+        "chunkSize": 20000
+      },
+      "metrics": {
+        "chunkOpsPerSec": [
+          182553,
+          127027,
+          176715,
+          178082,
+          164098,
+          140614,
+          168456,
+          159100,
+          169462,
+          160631
+        ],
+        "minChunk": 127027,
+        "maxChunk": 182553,
+        "dbMB": 24.8,
+        "walMB": 4.2
+      }
+    },
+    {
+      "id": "F1",
+      "name": "100-SET batch: pipelined vs sequential vs MULTI/EXEC vs MSET",
+      "params": {
+        "txns": 200,
+        "perTxn": 100
+      },
+      "metrics": {
+        "pipelinedSetsPerSec": 288469,
+        "sequentialSetsPerSec": 34808,
+        "multiExecSetsPerSec": 245851,
+        "msetSetsPerSec": 339252
+      }
+    },
+    {
+      "id": "F2",
+      "name": "PUBLISH fan-out delivered msgs/sec",
+      "params": {
+        "msgs": 10000,
+        "note": "subscribers share the bench process; see report caveat"
+      },
+      "metrics": {
+        "subs1": 249657,
+        "subs10": 392447,
+        "subs50": 388083
+      }
+    },
     {
       "id": "F3",
       "name": "open-loop GET latency @5k/s during TTL churn",
@@ -28,30 +498,200 @@
       "metrics": {
         "baseline": {
           "n": 25000,
-          "p50us": 803.2,
-          "p95us": 1406.7,
-          "p99us": 2607.9,
-          "maxUs": 7716.5,
-          "meanUs": 840.9,
-          "achievedRate": 5000
+          "p50us": 678.6,
+          "p95us": 1198.3,
+          "p99us": 2265.6,
+          "maxUs": 13528.3,
+          "meanUs": 722.1,
+          "achievedRate": 4999
         },
         "staggeredExpiry": {
           "n": 25000,
-          "p50us": 891,
-          "p95us": 15610.7,
-          "p99us": 21417.1,
-          "maxUs": 26337.9,
-          "meanUs": 2735.8,
-          "achievedRate": 4999
+          "p50us": 662.5,
+          "p95us": 1178.6,
+          "p99us": 2287.1,
+          "maxUs": 22042.1,
+          "meanUs": 727.4,
+          "achievedRate": 5000
         },
         "burstExpiry": {
           "n": 25000,
-          "p50us": 833.1,
-          "p95us": 9008.5,
-          "p99us": 14134.5,
-          "maxUs": 23384.8,
-          "meanUs": 1639.4,
-          "achievedRate": 5000
+          "p50us": 668.9,
+          "p95us": 1189.3,
+          "p99us": 2197.3,
+          "maxUs": 7425.3,
+          "meanUs": 697.9,
+          "achievedRate": 4999
+        }
+      }
+    },
+    {
+      "id": "F5",
+      "name": "GET of expired key (logical miss)",
+      "params": {
+        "n": 30000,
+        "note": "compare against A3 plain miss"
+      },
+      "metrics": {
+        "n": 25000,
+        "p50us": 24.5,
+        "p95us": 38.5,
+        "p99us": 79.3,
+        "maxUs": 1830.6,
+        "meanUs": 27.6
+      }
+    },
+    {
+      "id": "F6",
+      "name": "error-path throughput (client-side throw included)",
+      "params": {
+        "total": 20000,
+        "depth": 100
+      },
+      "metrics": {
+        "happyGetOpsPerSec": 392170,
+        "happyIncrOpsPerSec": 283433,
+        "wrongtypeGetOpsPerSec": 333522,
+        "incrNotIntOpsPerSec": 303860
+      }
+    },
+    {
+      "id": "F7",
+      "name": "APPEND 1KB x N to one key (value rewrite cost growth)",
+      "params": {
+        "appends": 2000,
+        "finalBytes": 2048000,
+        "window": 200
+      },
+      "metrics": {
+        "firstWindowMeanUs": 179,
+        "lastWindowMeanUs": 3937.4
+      }
+    },
+    {
+      "id": "G2",
+      "name": "Embedded command service time",
+      "params": {
+        "samples": 2000,
+        "warmup": 500,
+        "valueBytes": 64
+      },
+      "metrics": {
+        "incr": {
+          "n": 2000,
+          "p50us": 33.7,
+          "p95us": 42.5,
+          "p99us": 74,
+          "maxUs": 1295.3,
+          "meanUs": 36.7
+        },
+        "evalsha": {
+          "n": 2000,
+          "p50us": 78.5,
+          "p95us": 131.1,
+          "p99us": 445,
+          "maxUs": 1464.5,
+          "meanUs": 92.7
+        },
+        "hsetex": {
+          "n": 2000,
+          "p50us": 40.5,
+          "p95us": 51.4,
+          "p99us": 144,
+          "maxUs": 1072.8,
+          "meanUs": 45.5
+        },
+        "xadd100": {
+          "n": 2000,
+          "p50us": 64.5,
+          "p95us": 128.3,
+          "p99us": 397.9,
+          "maxUs": 1167.5,
+          "meanUs": 79.5
+        },
+        "xadd1000": {
+          "n": 2000,
+          "p50us": 227.9,
+          "p95us": 535.9,
+          "p99us": 1218.5,
+          "maxUs": 1540.4,
+          "meanUs": 276.8
+        }
+      }
+    },
+    {
+      "id": "G1",
+      "name": "embedServer vs spawnServer",
+      "params": {
+        "total": 100000,
+        "keyspace": 100000,
+        "valueBytes": 64,
+        "depth": 100,
+        "repeats": 3,
+        "warmup": 10000,
+        "serviceWarmup": 10000,
+        "note": "embed shares one event loop with the measuring client"
+      },
+      "metrics": {
+        "spawn": {
+          "getOpsPerSec": 350070,
+          "getRepeats": [
+            351398,
+            308637,
+            350070
+          ],
+          "setOpsPerSec": 133187,
+          "setRepeats": [
+            134315,
+            126862,
+            133187
+          ],
+          "getServiceTime": {
+            "n": 20000,
+            "p50us": 18.8,
+            "p95us": 25.8,
+            "p99us": 54.3,
+            "maxUs": 3033.8,
+            "meanUs": 20.9
+          },
+          "setServiceTime": {
+            "n": 20000,
+            "p50us": 32.5,
+            "p95us": 41.1,
+            "p99us": 87.2,
+            "maxUs": 1564.8,
+            "meanUs": 34.7
+          }
+        },
+        "embed": {
+          "getOpsPerSec": 318817,
+          "getRepeats": [
+            318817,
+            315615,
+            361917
+          ],
+          "setOpsPerSec": 93744,
+          "setRepeats": [
+            89107,
+            93744,
+            98762
+          ],
+          "getServiceTime": {
+            "n": 20000,
+            "p50us": 18.5,
+            "p95us": 30.3,
+            "p99us": 102.5,
+            "maxUs": 3094.6,
+            "meanUs": 22.2
+          },
+          "setServiceTime": {
+            "n": 20000,
+            "p50us": 32.8,
+            "p95us": 40,
+            "p99us": 67.5,
+            "maxUs": 1954,
+            "meanUs": 34.2
+          }
         }
       }
     },
@@ -67,27 +707,80 @@
       },
       "metrics": {
         "card1000": {
-          "hgetallMeanMs": 0.4,
-          "smembersMeanMs": 0.2
+          "hgetallMeanMs": 0.3,
+          "smembersMeanMs": 0.1
         },
         "card10000": {
-          "hgetallMeanMs": 3.6,
-          "smembersMeanMs": 1.5
+          "hgetallMeanMs": 3.3,
+          "smembersMeanMs": 1.2
         },
         "card100000": {
-          "hgetallMeanMs": 57.1,
-          "smembersMeanMs": 16.8
+          "hgetallMeanMs": 29.9,
+          "smembersMeanMs": 10.8
         },
         "singleMemberOnBig": {
           "setCard": 100000,
-          "srandmemberMeanUs": 1701.8,
-          "spopMeanUs": 1699.5
+          "srandmemberMeanUs": 2168.8,
+          "spopMeanUs": 2120.9
         },
         "delWholeCollectionMs": {
-          "H10000": 5.1,
-          "S10000": 4.4,
-          "H100000": 53.4,
-          "S100000": 42.8
+          "H10000": 0.3,
+          "S10000": 0.1,
+          "H100000": 0.1,
+          "S100000": 0.1
+        }
+      }
+    },
+    {
+      "id": "I1",
+      "name": "hot cache on (64MB) vs off — GET/SET, 100k-key working set",
+      "params": {
+        "total": 100000,
+        "depth": 100,
+        "keyspace": 100000
+      },
+      "metrics": {
+        "cacheOn": {
+          "getOpsPerSec": 396084,
+          "getRepeats": [
+            387292,
+            399912,
+            396084
+          ],
+          "setOpsPerSec": 146139,
+          "getServiceTime": {
+            "n": 20000,
+            "p50us": 17.8,
+            "p95us": 27,
+            "p99us": 53.8,
+            "maxUs": 2543.8,
+            "meanUs": 19.6
+          },
+          "cpu": {
+            "benchCpuPct": 62,
+            "serverCpuPct": 86
+          }
+        },
+        "cacheOff": {
+          "getOpsPerSec": 207925,
+          "getRepeats": [
+            206093,
+            208691,
+            207925
+          ],
+          "setOpsPerSec": 164164,
+          "getServiceTime": {
+            "n": 20000,
+            "p50us": 26,
+            "p95us": 34.1,
+            "p99us": 65.3,
+            "maxUs": 447,
+            "meanUs": 27.2
+          },
+          "cpu": {
+            "benchCpuPct": 48,
+            "serverCpuPct": 90
+          }
         }
       }
     }

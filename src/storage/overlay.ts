@@ -37,7 +37,7 @@
  */
 
 import { RespError, TypeMismatchError } from "../engine/errors";
-import { concatBytes, formatFloat, parseFloatStrict, parseIntStrict } from "./sqlite";
+import { checkedInteger, concatBytes, formatFloat, parseFloatStrict, parseIntStrict } from "./sqlite";
 import type {
   OverlayBase,
   RedisType,
@@ -52,6 +52,7 @@ const ENC = new TextEncoder();
 type Exp = number | null;
 
 interface FieldDelta {
+  at?: number | null;
   /** New value, or null when the field was deleted. */
   v: Uint8Array | null;
   /** Whether the base hash had this field when it was first touched. */
@@ -137,6 +138,7 @@ export class OverlayStorage implements StorageEngine {
   #peakBytes = 0;
   #flushed = 0;
   #applying = false;
+  #libraries: string[] | null = null;
   /** Whether the reaper's main-thread sweep may run (off in worker mode). */
   mainThreadSweep: boolean;
   /** Buffer size that triggers onPressure. */
@@ -209,6 +211,7 @@ export class OverlayStorage implements StorageEngine {
     this.#applying = true;
     try {
       this.base.withTransaction(() => {
+        if (this.#libraries) this.base.saveLibraries(this.#libraries);
         if (this.#baseCleared) {
           this.base.tombstoneAll();
           clearedBase = true;
@@ -224,6 +227,7 @@ export class OverlayStorage implements StorageEngine {
     }
     // Committed: only now drop the applied entries (a rolled-back slice keeps
     // its entries buffered and is retried by the next step).
+    this.#libraries = null;
     if (clearedBase) this.#baseCleared = false;
     for (const k of applied) {
       const e = this.#entries.get(k)!;
@@ -295,6 +299,98 @@ export class OverlayStorage implements StorageEngine {
     return this.base.sweepExpired(now);
   }
 
+  keysAfter(after: Uint8Array | null, limit: number, now: number): Uint8Array[] {
+    if (!this.#active) return this.base.keysAfter(after, limit, now);
+    // At most one base row per overlay entry can be hidden by the buffer.
+    const base = this.#baseCleared ? [] : this.base.keysAfter(after, limit + this.#entries.size, now);
+    const result = base.filter((k) => !this.#entries.has(mk(k)));
+    for (const id of this.#entries.keys()) {
+      const k = unmk(id);
+      if ((!after || Buffer.compare(k, after) > 0) && this.#live(k, now)) result.push(k);
+    }
+    return result.sort(Buffer.compare).slice(0, limit);
+  }
+
+  streamGet(key: Uint8Array, now: number): Uint8Array | null {
+    if (!this.#active) return this.base.streamGet(key, now);
+    const v = this.#liveTyped(key, "stream", now);
+    return !v ? null : v.entry ? v.entry.str : this.base.streamGet(key, now);
+  }
+
+  fieldTime(key: Uint8Array, field: Uint8Array, now: number): number | null {
+    if (!this.#active) return this.base.fieldTime(key, field, now);
+    const v = this.#liveTyped(key, "hash", now);
+    if (!v) return null;
+    const delta = v.entry?.hash?.get(mk(field));
+    if (delta || v.entry?.reset) return delta?.at ?? null;
+    return this.base.fieldTime(key, field, v.baseNow);
+  }
+
+  setFieldTime(key: Uint8Array, field: Uint8Array, at: number | null, now: number): void {
+    if (!this.#active) return this.base.setFieldTime(key, field, at, now);
+    const value = this.hGet(key, field, now);
+    if (value === null) return;
+    this.hSet(key, [[field, value]], now);
+    this.#entries.get(mk(key))!.hash!.get(mk(field))!.at = at;
+  }
+
+  deadlines(until: number) {
+    if (!this.#active) return this.base.deadlines(until);
+    const rows = this.#baseCleared
+      ? []
+      : this.base.deadlines(until, 0).filter(({ key, field }) => {
+          const e = this.#entries.get(mk(key));
+          return !e || (!e.reset && !e.hash?.has(mk(field)));
+        });
+    for (const [k, e] of this.#entries)
+      if (e.hash)
+        for (const [f, d] of e.hash) {
+          if (d.at != null && d.at <= until) rows.push({ key: unmk(k), field: unmk(f), at: d.at });
+        }
+    return rows;
+  }
+
+  libraries() {
+    return this.#libraries ?? this.base.libraries();
+  }
+  saveLibraries(sources: string[]) {
+    if (!this.#active) this.base.saveLibraries(sources);
+    else this.#libraries = sources.slice();
+  }
+  nextDeadline(): number {
+    let next =
+      this.#baseCleared && this.#active
+        ? Infinity
+        : this.base.nextDeadline(this.#active ? 0 : undefined);
+    if (this.#active)
+      for (const e of this.#entries.values())
+        if (e.hash) for (const d of e.hash.values()) if (d.at != null) next = Math.min(next, d.at);
+    return next;
+  }
+
+  keyspace(now: number, count: number) {
+    if (!this.#active) return this.base.keyspace(now, count);
+    const stats = this.#baseCleared
+      ? Array.from({ length: count }, () => ({ keys: 0, expires: 0, ttlSum: 0 }))
+      : this.base.keyspace(now, count);
+    for (const k of this.#entries.keys()) {
+      const key = unmk(k);
+      const row = stats[count === 1 ? 0 : key[0]! * 256 + key[1]!]!;
+      const adjust = (expiry: number | null, sign: number) => {
+        row.keys += sign;
+        if (expiry !== null) {
+          row.expires += sign;
+          row.ttlSum += sign * (expiry - now);
+        }
+      };
+      const old = this.#baseCleared ? null : this.base.metaOf(key, now);
+      if (old) adjust(old.expireAtMs, -1);
+      const current = this.#live(key, now);
+      if (current) adjust(current.expire, 1);
+    }
+    return stats;
+  }
+
   dbsize(now: number): number {
     if (!this.#active) return this.base.dbsize(now);
     let n = this.#baseCleared ? 0 : this.base.dbsize(now);
@@ -322,9 +418,7 @@ export class OverlayStorage implements StorageEngine {
 
   kvGetEx(key: Uint8Array, now: number): { value: Uint8Array; expireAtMs: number | null } | null {
     if (!this.#active) {
-      return this.base.kvGetEx
-        ? this.base.kvGetEx(key, now)
-        : this.#baseKvGetEx(key, now);
+      return this.base.kvGetEx ? this.base.kvGetEx(key, now) : this.#baseKvGetEx(key, now);
     }
     const v = this.#live(key, now);
     if (!v) return null;
@@ -341,10 +435,10 @@ export class OverlayStorage implements StorageEngine {
     const expire =
       opts.expireAtMs !== undefined && opts.expireAtMs !== null
         ? opts.expireAtMs
-        : opts.keepTtl && v?.type === "string"
+        : opts.keepTtl && v
           ? v.expire
           : null;
-    this.#putString(key, value, expire);
+    this.#putString(key, value, expire, opts.stream);
     return "set";
   }
 
@@ -352,7 +446,7 @@ export class OverlayStorage implements StorageEngine {
     if (!this.#active) return this.base.incrBy(key, delta, now);
     const v = this.#live(key, now);
     const cur = this.kvGet(key, now); // WRONGTYPE check
-    const next = (cur === null ? 0n : parseIntStrict(cur)) + delta;
+    const next = checkedInteger((cur === null ? 0n : parseIntStrict(cur)) + delta);
     this.#putString(key, ENC.encode(next.toString()), v?.expire ?? null);
     return next;
   }
@@ -379,11 +473,7 @@ export class OverlayStorage implements StorageEngine {
 
   // ── hash ───────────────────────────────────────────────────────────────--
 
-  hSet(
-    key: Uint8Array,
-    pairs: ReadonlyArray<readonly [Uint8Array, Uint8Array]>,
-    now: number,
-  ): number {
+  hSet(key: Uint8Array, pairs: ReadonlyArray<readonly [Uint8Array, Uint8Array]>, now: number): number {
     if (!this.#active) return this.base.hSet(key, pairs, now);
     const [e, baseNow] = this.#ensure(key, "hash", now);
     let added = 0;
@@ -488,8 +578,10 @@ export class OverlayStorage implements StorageEngine {
   hIncrBy(key: Uint8Array, field: Uint8Array, delta: bigint, now: number): bigint {
     if (!this.#active) return this.base.hIncrBy(key, field, delta, now);
     const cur = this.hGet(key, field, now);
-    const next = (cur === null ? 0n : parseIntStrict(cur)) + delta;
+    const next = checkedInteger((cur === null ? 0n : parseIntStrict(cur)) + delta);
+    const at = this.fieldTime(key, field, now);
     this.hSet(key, [[field, ENC.encode(next.toString())]], now);
+    if (at !== null) this.setFieldTime(key, field, at, now);
     return next;
   }
 
@@ -497,7 +589,10 @@ export class OverlayStorage implements StorageEngine {
     if (!this.#active) return this.base.hIncrByFloat(key, field, delta, now);
     const cur = this.hGet(key, field, now);
     const next = (cur === null ? 0 : parseFloatStrict(cur)) + delta;
+    if (!Number.isFinite(next)) throw new RespError("ERR", "increment would produce NaN or Infinity");
+    const at = this.fieldTime(key, field, now);
     this.hSet(key, [[field, ENC.encode(formatFloat(next))]], now);
+    if (at !== null) this.setFieldTime(key, field, at, now);
     return next;
   }
 
@@ -915,20 +1010,21 @@ export class OverlayStorage implements StorageEngine {
   /** Entry for a TTL change on a live key of any type. */
   #ensureAny(key: Uint8Array, v: View, now: number): Entry {
     if (v.entry) return v.entry;
-    if (v.type === "string") {
+    if (v.type === "string" || v.type === "stream") {
       // Strings are single values: materialize as a full replacement.
-      const value = this.kvGet(key, now)!;
-      this.#putString(key, value, v.expire);
+      const stream = v.type === "stream";
+      const value = stream ? this.streamGet(key, now)! : this.kvGet(key, now)!;
+      this.#putString(key, value, v.expire, stream);
       return this.#entries.get(mk(key))!;
     }
     return this.#ensure(key, v.type, now)[0];
   }
 
-  #putString(key: Uint8Array, value: Uint8Array, expire: Exp): void {
+  #putString(key: Uint8Array, value: Uint8Array, expire: Exp, stream = false): void {
     const k = mk(key);
     const old = this.#entries.get(k);
     if (old) this.#bytes -= old.bytes;
-    const e = newEntry("string", true, expire, null);
+    const e = newEntry(stream ? "stream" : "string", true, expire, null);
     e.str = value;
     e.bytes = ENTRY_OVERHEAD + key.length + value.length;
     this.#entries.set(k, e);
@@ -968,6 +1064,7 @@ export class OverlayStorage implements StorageEngine {
     switch (e.type) {
       case "list":
         return listLen(e) === 0;
+      case "stream":
       case "string":
       case null:
         return false;
@@ -1029,7 +1126,12 @@ export class OverlayStorage implements StorageEngine {
     return out;
   }
 
-  #pop(key: Uint8Array, count: number | null, side: "L" | "R", now: number): Uint8Array[] | Uint8Array | null {
+  #pop(
+    key: Uint8Array,
+    count: number | null,
+    side: "L" | "R",
+    now: number,
+  ): Uint8Array[] | Uint8Array | null {
     const v = this.#liveTyped(key, "list", now);
     if (!v) return null;
     const [e, baseNow] = this.#ensure(key, "list", now);
@@ -1097,8 +1199,9 @@ export class OverlayStorage implements StorageEngine {
     if (e.reset) {
       if (e.type !== "string" && base.metaOf(key, now) !== null) base.del([key], now);
       switch (e.type) {
+        case "stream":
         case "string":
-          base.kvSet(key, e.str!, now, { expireAtMs: view.expire });
+          base.kvSet(key, e.str!, now, { expireAtMs: view.expire, stream: e.type === "stream" });
           return;
         case "hash":
           base.hSet(key, hashSets(e), now);
@@ -1134,7 +1237,9 @@ export class OverlayStorage implements StorageEngine {
         }
         case "zset": {
           const ups = zsetUpserts(e);
-          const rems = [...e.zset!].filter(([, d]) => d.score === null && d.baseHad).map(([m]) => unmk(m));
+          const rems = [...e.zset!]
+            .filter(([, d]) => d.score === null && d.baseHad)
+            .map(([m]) => unmk(m));
           if (ups.length > 0) base.zAdd(key, ups, now);
           if (rems.length > 0) base.zRem(key, rems, now);
           break;
@@ -1149,6 +1254,8 @@ export class OverlayStorage implements StorageEngine {
         }
       }
     }
+    if (e.hash)
+      for (const [f, d] of e.hash) if (d.v && d.at != null) base.setFieldTime(key, unmk(f), d.at, now);
     // The merged view's expiry is the truth. Re-assert it last: a list whose
     // base rows were all popped (then refilled) was recreated without a TTL.
     if (view.expire !== null) base.setExpireRaw(key, view.expire);
@@ -1157,7 +1264,12 @@ export class OverlayStorage implements StorageEngine {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-function newEntry(type: RedisType | null, reset: boolean, expire: Exp | undefined, baseExpire: Exp): Entry {
+function newEntry(
+  type: RedisType | null,
+  reset: boolean,
+  expire: Exp | undefined,
+  baseExpire: Exp,
+): Entry {
   return {
     type,
     reset,

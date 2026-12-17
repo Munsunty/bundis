@@ -14,12 +14,14 @@ export class ExpiryReaper {
   constructor(
     private readonly storage: StorageEngine,
     private readonly intervalMs: number,
+    private readonly expireFields?: (now: number) => void,
   ) {}
 
   start(): void {
     if (this.#timer !== null) return;
     this.#timer = setInterval(() => {
       try {
+        this.expireFields?.(Date.now());
         this.storage.sweepExpired(Date.now());
       } catch (err) {
         // A transient storage error (SQLITE_BUSY, disk) must not kill the

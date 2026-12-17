@@ -1,26 +1,26 @@
 /**
  * bundis benchmark suite — runs every case in bench/PLAN.md serially and writes
- * bench/results.json. Progress goes to stderr; the JSON file is the artifact.
+ * bench/results.json. Partial runs and failures go to bench/results.local.json.
  *
  * Usage:
- *   bun run bench/run.ts            # full run (~3-5 min)
- *   bun run bench/run.ts --quick    # 10x smaller, smoke-check the harness
- *   bun run bench/run.ts --only A,B # run only matching case-id prefixes
+ *   bun --no-env-file bench/run.ts              # full run
+ *   bun --no-env-file bench/run.ts --quick      # smaller smoke test
+ *   bun --no-env-file bench/run.ts --only G1,G2 # matching case-id prefixes
  *
  * Methodology invariants (see bench/lib.ts header):
- * - server in a separate process (spawnServer); embed only inside G1
+ * - server in a separate process (spawnServer); embed in G1 and G2
  * - file-backed WAL DB is the default; :memory: only in E1's ceiling leg
- * - fresh server + fresh DB per case; clients close before server stop
+ * - a fresh temporary DB per withServer call; some cases share a server
  * - closed-loop numbers are service time @ concurrency 1; open-loop for F3
  */
 
-import { tmpdir } from "node:os";
+import { cpus, release, tmpdir, totalmem } from "node:os";
+import { version } from "../package.json";
 import { unlinkSync, statSync, copyFileSync } from "node:fs";
 import { join } from "node:path";
 import { RedisClient } from "bun";
 import {
   asciiPayload,
-  binaryPayload,
   connect,
   key,
   keyArray,
@@ -406,7 +406,7 @@ async function caseE(): Promise<void> {
         try {
           const t1 = Bun.nanoseconds();
           c = await connect(server.url);
-          await c.get(key("cold", 1));
+          if ((await c.get(key("cold", 1))) !== VAL64) throw new Error("E3 read-back failed");
           const t2 = Bun.nanoseconds();
           readyMs.push((t1 - t0) / 1e6);
           firstGetMs.push((t2 - t1) / 1e6);
@@ -425,6 +425,7 @@ async function caseE(): Promise<void> {
       "cold start with 100k-key file DB",
       { keys: KEYS, repeats: 5, note: "fresh file copy per repeat" },
       {
+        spawnToFirstGetMedianMs: r1(median(readyMs.map((ms, i) => ms + firstGetMs[i]!))),
         spawnToReadyMedianMs: r1(median(readyMs)),
         connectFirstGetMedianMs: r1(median(firstGetMs)),
         readyMsSamples: readyMs.map(r1),
@@ -646,7 +647,7 @@ async function caseF(): Promise<void> {
         const s = await measureServiceTime(N - n(5000), n(5000), (i) => c.get(ttlKeys[i]!));
         results.add(
           "F5",
-          "GET of expired key (lazy-expiry DELETE on read path)",
+          "GET of expired key (logical miss)",
           { n: N, note: "compare against A3 plain miss" },
           { ...s },
         );
@@ -712,9 +713,42 @@ async function caseF(): Promise<void> {
 
 // ── G. launch modes ──────────────────────────────────────────────────────---
 
+/** Compare common embedded operations at concurrency 1, with bounded data sizes. */
+async function embeddedFeatures(): Promise<void> {
+  const samples = n(2_000);
+  const warmup = n(500);
+  await withServer(async (c) => {
+    const sha = await c.script("LOAD", "return redis.call('INCR', KEYS[1])");
+    const measure = (fn: () => Promise<unknown>) => measureServiceTime(samples, warmup, fn);
+    const incr = await measure(() => c.incr("direct"));
+    const evalsha = await measure(() => c.evalsha(sha, 1, "scripted"));
+    const hsetex = await measure(() => c.hsetex("session", "EX", 60, "FIELDS", 1, "data", VAL64));
+    const expected = String(samples + warmup);
+    if (
+      (await c.get("direct")) !== expected ||
+      (await c.get("scripted")) !== expected ||
+      (await c.hget("session", "data")) !== VAL64
+    ) throw new Error("G2 read-back failed");
+
+    const append = async (limit: number) => {
+      const stream = "events:" + limit;
+      const add = () => c.xadd(stream, "MAXLEN", "=", limit, "*", "data", VAL64);
+      for (let i = 0; i < limit; i++) await add();
+      const stats = await measure(add);
+      if ((await c.xlen(stream)) !== limit) throw new Error("G2 stream length changed");
+      return stats;
+    };
+    const xadd100 = await append(100);
+    const xadd1000 = await append(1000);
+    results.add("G2", "Embedded command service time", { samples, warmup, valueBytes: 64 },
+      { incr, evalsha, hsetex, xadd100, xadd1000 });
+  }, { mode: "embed" });
+}
+
 async function caseG(): Promise<void> {
+  if (wants("G2")) await embeddedFeatures();
   if (!wants("G1")) return;
-  const TOTAL = n(50_000);
+  const TOTAL = n(100_000);
   const HOT = n(100_000);
   const out: Record<string, unknown> = {};
   for (const mode of ["spawn", "embed"] as const) {
@@ -728,8 +762,19 @@ async function caseG(): Promise<void> {
         const set = await repeatThroughput(REPS, () =>
           measureThroughput(TOTAL, 100, (i) => c.set(hot[wrapIdx(i, HOT)]!, VAL64)),
         );
-        const svc = await measureServiceTime(n(10_000), n(3000), (i) => c.get(hot[i % HOT]!));
-        out[mode] = { getOpsPerSec: get.opsPerSec, setOpsPerSec: set.opsPerSec, getServiceTime: svc };
+        const samples = n(20_000);
+        const warmup = n(10_000);
+        const getServiceTime = await measureServiceTime(samples, warmup, (i) => c.get(hot[i % HOT]!));
+        const setServiceTime = await measureServiceTime(samples, warmup, (i) => c.set(hot[i % HOT]!, VAL64));
+        if ((await c.get(hot[0]!)) !== VAL64) throw new Error("G1 read-back failed");
+        out[mode] = {
+          getOpsPerSec: get.opsPerSec,
+          getRepeats: get.repeats,
+          setOpsPerSec: set.opsPerSec,
+          setRepeats: set.repeats,
+          getServiceTime,
+          setServiceTime,
+        };
       },
       { mode },
     );
@@ -737,7 +782,9 @@ async function caseG(): Promise<void> {
   results.add(
     "G1",
     "embedServer vs spawnServer",
-    { total: TOTAL, note: "embed shares one event loop with the measuring client" },
+    { total: TOTAL, keyspace: HOT, valueBytes: 64, depth: 100, repeats: REPS,
+      warmup: 10_000, serviceWarmup: n(10_000),
+      note: "embed shares one event loop with the measuring client" },
     out,
   );
 }
@@ -830,8 +877,7 @@ async function caseI(): Promise<void> {
 const started = Date.now();
 console.error(`bundis bench${QUICK ? " (quick)" : ""} starting…`);
 
-// One failing case records an error and the suite keeps going — results.json
-// must always be written with whatever was collected.
+// Keep running after a failed group and preserve the last complete report.
 const caseFns: Array<[string, () => Promise<void>]> = [
   ["A", caseA],
   ["B", caseB],
@@ -844,6 +890,7 @@ const caseFns: Array<[string, () => Promise<void>]> = [
   ["I", caseI],
 ];
 for (const [group, fn] of caseFns) {
+  if (ONLY && !ONLY.some((p) => p.startsWith(group))) continue;
   try {
     await fn();
   } catch (e) {
@@ -856,22 +903,29 @@ const meta = {
   quick: QUICK,
   durationSec: Math.round((Date.now() - started) / 1000),
   bun: Bun.version,
-  platform: `${process.platform} ${(await Bun.$`uname -r`.text()).trim()}`,
-  cpu: (await Bun.$`sysctl -n machdep.cpu.brand_string`.text()).trim(),
-  cores: Number((await Bun.$`sysctl -n hw.ncpu`.text()).trim()),
-  memGB: Math.round(Number((await Bun.$`sysctl -n hw.memsize`.text()).trim()) / 2 ** 30),
+  packageVersion: version,
+  platform: process.platform + " " + release(),
+  cpu: cpus()[0]?.model,
+  cores: cpus().length,
+  memGB: Math.round(totalmem() / 2 ** 30),
   commit: (await Bun.$`git rev-parse --short HEAD`.text()).trim(),
+  modified: Boolean((await Bun.$`git status --porcelain -- src bench/run.ts bench/lib.ts package.json bun.lock`.text()).trim()),
   config: {
-    serverMode: "spawnServer (separate process); embed only in G1",
-    db: "file-backed WAL in tmpdir (fresh per case); :memory: only in E1 ceiling leg",
+    serverMode: "spawnServer except G1 (both modes) and G2 (embedServer)",
+    maintenance: "auto (worker on file databases)",
+    cacheMb: "64 unless a case overrides",
+    db: "file-backed WAL in tmpdir (temporary files); :memory: only in E1 ceiling leg",
     client: "stock Bun.RedisClient, autoReconnect off",
     reaperIntervalMs: "100 (default) unless a case overrides",
   },
 };
 
+// A smoke test or a partial failure must never overwrite the published run.
+const failed = !results.cases.length || results.cases.some((c) => "error" in c.metrics);
+const output = QUICK || ONLY || failed ? "results.local.json" : "results.json";
 await Bun.write(
-  new URL("./results.json", import.meta.url),
-  JSON.stringify({ meta, cases: results.cases }, null, 2),
+  new URL("./" + output, import.meta.url),
+  JSON.stringify({ meta, cases: results.cases }, null, 2) + "\n",
 );
-console.error(`done in ${meta.durationSec}s → bench/results.json`);
-process.exit(0); // a lingering client/socket handle otherwise keeps the loop alive
+console.error(`done in ${meta.durationSec}s → bench/${output}`);
+process.exit(failed ? 1 : 0);

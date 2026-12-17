@@ -23,6 +23,7 @@ export function zadd(ctx: CommandContext): Reply {
   let incr = false;
   for (; i < ctx.argc; i++) {
     const tok = ctx.upper(i);
+    if ((tok === "NX" && mode === "XX") || (tok === "XX" && mode === "NX")) throw Errors.syntax();
     if (tok === "NX") mode = "NX";
     else if (tok === "XX") mode = "XX";
     else if (tok === "GT") gt = true;
@@ -50,10 +51,6 @@ export function zadd(ctx: CommandContext): Reply {
     return next === null ? R.nullReply() : R.double(next);
   }
   return R.int(ctx.storage.zAdd(ctx.arg(0), entries, ctx.nowMs, opts));
-}
-
-export function zrange(ctx: CommandContext): Reply {
-  return rangeByRank(ctx, false);
 }
 
 export function zrevrange(ctx: CommandContext): Reply {
@@ -85,7 +82,7 @@ export function zrangebyscore(ctx: CommandContext): Reply {
   const max = parseBound(ctx.str(2));
   let withScores = false;
   let limit: { offset: number; count: number } | null = null;
-  for (let i = 3; i < ctx.argc; ) {
+  for (let i = 3; i < ctx.argc;) {
     const tok = ctx.upper(i);
     if (tok === "WITHSCORES") {
       withScores = true;
@@ -105,12 +102,6 @@ export function zscore(ctx: CommandContext): Reply {
   ctx.requireExactArgc(2);
   const score = ctx.storage.zScore(ctx.arg(0), ctx.arg(1), ctx.nowMs);
   return score === null ? R.nullReply() : R.double(score);
-}
-
-export function zrank(ctx: CommandContext): Reply {
-  ctx.requireExactArgc(2);
-  const rank = ctx.storage.zRank(ctx.arg(0), ctx.arg(1), ctx.nowMs);
-  return rank === null ? R.nullReply() : R.int(rank);
 }
 
 export function zcard(ctx: CommandContext): Reply {

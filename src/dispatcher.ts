@@ -8,12 +8,27 @@
  * `executeCore` directly to run queued commands.
  */
 
+import { hashKey } from "./sidecar/watch";
+import { validArity, positions } from "./engine/arity";
 import { R, type Reply } from "./resp/types";
 import type { Command } from "./resp/types";
 import { CommandContext, type ServerContext } from "./engine/context";
 import { Errors, toRespError } from "./engine/errors";
 import type { Connection } from "./connection";
 
+import * as keys from "./commands/keys";
+import * as fields from "./commands/fields";
+import * as collections from "./commands/collections";
+import * as ranges from "./commands/ranges";
+import * as binary from "./commands/binary";
+import * as sort from "./commands/sort";
+import * as geo from "./commands/geo";
+import * as hll from "./commands/hll";
+import * as stream from "./commands/stream";
+import * as dump from "./commands/dump";
+import * as instance from "./commands/instance";
+import * as lua from "./commands/lua";
+import * as increx from "./commands/increx";
 import * as handshake from "./commands/handshake";
 import * as string from "./commands/string";
 import * as expire from "./commands/expire";
@@ -40,6 +55,132 @@ const TABLE: Record<string, Handler> = {
   INFO: handshake.info,
   CLIENT: handshake.client,
 
+  GETEX: keys.getex,
+  EXPIRETIME: keys.expiretime,
+  PEXPIRETIME: keys.expiretime,
+  KEYS: keys.keys,
+  RANDOMKEY: keys.keys,
+  SCAN: keys.scan,
+  HSCAN: keys.scan,
+  SSCAN: keys.scan,
+  ZSCAN: keys.scan,
+  COPY: keys.copy,
+  RENAME: keys.copy,
+  RENAMENX: keys.copy,
+  TOUCH: string.exists,
+  HSTRLEN: (c) => R.int(c.storage.hGet(c.arg(0), c.arg(1), c.nowMs)?.length ?? 0),
+  HRANDFIELD: fields.randomField,
+  HGETDEL: fields.fields,
+  HGETEX: fields.fields,
+  HSETEX: fields.fields,
+  HEXPIRE: fields.fields,
+  HPEXPIRE: fields.fields,
+  HEXPIREAT: fields.fields,
+  HPEXPIREAT: fields.fields,
+  HTTL: fields.fields,
+  HPTTL: fields.fields,
+  HEXPIRETIME: fields.fields,
+  HPEXPIRETIME: fields.fields,
+  HPERSIST: fields.fields,
+  SMOVE: collections.smove,
+  SMISMEMBER: collections.smismember,
+  SUNION: collections.algebra,
+  SUNIONSTORE: collections.algebra,
+  SINTER: collections.algebra,
+  SINTERSTORE: collections.algebra,
+  SINTERCARD: collections.algebra,
+  SDIFF: collections.algebra,
+  SDIFFSTORE: collections.algebra,
+  ZUNION: collections.algebra,
+  ZUNIONSTORE: collections.algebra,
+  ZINTER: collections.algebra,
+  ZINTERSTORE: collections.algebra,
+  ZINTERCARD: collections.algebra,
+  ZDIFF: collections.algebra,
+  ZDIFFSTORE: collections.algebra,
+  LSET: collections.listEdit,
+  LINSERT: collections.listEdit,
+  LTRIM: collections.listEdit,
+  LREM: collections.listEdit,
+  LPOS: collections.listEdit,
+  LPUSHX: collections.listEdit,
+  RPUSHX: collections.listEdit,
+  LMOVE: collections.move,
+  BLMOVE: collections.move,
+  RPOPLPUSH: collections.move,
+  BRPOPLPUSH: collections.move,
+  BLPOP: collections.pop,
+  BRPOP: collections.pop,
+  LMPOP: collections.pop,
+  BLMPOP: collections.pop,
+  ZPOPMIN: collections.pop,
+  ZPOPMAX: collections.pop,
+  BZPOPMIN: collections.pop,
+  BZPOPMAX: collections.pop,
+  ZMPOP: collections.pop,
+  BZMPOP: collections.pop,
+  ZINCRBY: ranges.zextra,
+  ZMSCORE: ranges.zextra,
+  ZRANK: ranges.zextra,
+  ZREVRANK: ranges.zextra,
+  ZRANDMEMBER: ranges.zextra,
+  ZRANGE: ranges.sortedRange,
+  ZRANGESTORE: ranges.sortedRange,
+  ZCOUNT: ranges.sortedRange,
+  ZLEXCOUNT: ranges.sortedRange,
+  ZRANGEBYLEX: ranges.sortedRange,
+  ZREVRANGEBYLEX: ranges.sortedRange,
+  ZREVRANGEBYSCORE: ranges.sortedRange,
+  ZREMRANGEBYLEX: ranges.sortedRange,
+  ZREMRANGEBYRANK: ranges.sortedRange,
+  ZREMRANGEBYSCORE: ranges.sortedRange,
+  GETRANGE: binary.binary,
+  SUBSTR: binary.binary,
+  SETRANGE: binary.binary,
+  GETBIT: binary.binary,
+  SETBIT: binary.binary,
+  BITPOS: binary.binary,
+  BITCOUNT: binary.binary,
+  BITFIELD: binary.binary,
+  LCS: binary.lcs,
+  BITOP: binary.bitop,
+  SORT: sort.sort,
+  GEOADD: geo.geo,
+  GEOHASH: geo.geo,
+  GEOPOS: geo.geo,
+  GEODIST: geo.geo,
+  GEOSEARCH: geo.geo,
+  GEOSEARCHSTORE: geo.geo,
+  PFADD: hll.hll,
+  PFCOUNT: hll.hll,
+  PFMERGE: hll.hll,
+  XADD: stream.stream,
+  XLEN: stream.stream,
+  XRANGE: stream.stream,
+  XREVRANGE: stream.stream,
+  XSETID: stream.stream,
+  XTRIM: stream.stream,
+  XDEL: stream.stream,
+  XPENDING: stream.pending,
+  XACK: stream.pending,
+  XCLAIM: stream.pending,
+  XAUTOCLAIM: stream.pending,
+  XREAD: stream.xread,
+  XREADGROUP: stream.xread,
+  XGROUP: stream.xgroup,
+  XINFO: stream.info,
+  DUMP: dump.dump,
+  TIME: instance.instance,
+  LASTSAVE: instance.instance,
+  WAIT: instance.instance,
+  DEBUG: instance.instance,
+  OBJECT: instance.instance,
+  SCRIPT: lua.scripting,
+  FUNCTION: lua.scripting,
+  FCALL: lua.scripting,
+  EVAL: lua.scripting,
+  EVALSHA: lua.scripting,
+  INCREX: increx.increx,
   // string / kv
   SET: string.set,
   GET: string.get,
@@ -108,15 +249,16 @@ const TABLE: Record<string, Handler> = {
 
   // zset
   ZADD: zset.zadd,
-  ZRANGE: zset.zrange,
   ZREVRANGE: zset.zrevrange,
   ZRANGEBYSCORE: zset.zrangebyscore,
   ZSCORE: zset.zscore,
-  ZRANK: zset.zrank,
   ZCARD: zset.zcard,
   ZREM: zset.zrem,
 
   // pub/sub
+  SSUBSCRIBE: pubsub.shard,
+  SUNSUBSCRIBE: pubsub.shard,
+  SPUBLISH: (c) => R.int(c.server.hub.spublish(c.str(0), c.arg(1))),
   SUBSCRIBE: pubsub.subscribe,
   UNSUBSCRIBE: pubsub.unsubscribe,
   PSUBSCRIBE: pubsub.psubscribe,
@@ -135,7 +277,7 @@ const TABLE: Record<string, Handler> = {
   // server / admin
   TYPE: admin.type,
   DBSIZE: admin.dbsize,
-  FLUSHDB: admin.flushall, // single DB: FLUSHDB == FLUSHALL
+  FLUSHDB: admin.flushall,
   FLUSHALL: admin.flushall,
   CONFIG: admin.config,
   COMMAND: admin.command,
@@ -143,16 +285,22 @@ const TABLE: Record<string, Handler> = {
 };
 
 /** Number of dispatchable commands (COMMAND COUNT). */
+export function commandNames(): string[] {
+  return Object.keys(TABLE);
+}
 export function commandCount(): number {
   return Object.keys(TABLE).length;
 }
 
 /** Commands permitted while in SUBSCRIBED mode (§6.1). */
 const SUBSCRIBE_ALLOWED = new Set([
+  "SSUBSCRIBE",
+  "SUNSUBSCRIBE",
   "SUBSCRIBE",
   "UNSUBSCRIBE",
   "PSUBSCRIBE",
   "PUNSUBSCRIBE",
+  "PUBSUB",
   "PING",
   "QUIT",
   "RESET",
@@ -176,12 +324,9 @@ export function dispatch(
 ): void {
   if (command.name === "") return; // empty multibulk / blank inline line
 
+  if (server.waiters.defer(conn, command)) return;
   // Auth gate.
-  if (
-    server.config.password !== null &&
-    !conn.authed &&
-    !PREAUTH_ALLOWED.has(command.name)
-  ) {
+  if (server.config.password !== null && !conn.authed && !PREAUTH_ALLOWED.has(command.name)) {
     conn.send(errReply(Errors.noAuth()));
     return;
   }
@@ -192,6 +337,12 @@ export function dispatch(
     return;
   }
 
+  if (TABLE[command.name] && !validArity(command.name, command.args.length)) {
+    if (conn.txn) conn.txn.error = true;
+    conn.send(errReply(Errors.wrongArgs(command.name)));
+    return;
+  }
+
   // MULTI queueing.
   if (conn.txn && !TXN_CONTROL.has(command.name)) {
     if (!TABLE[command.name]) {
@@ -199,14 +350,20 @@ export function dispatch(
       conn.send(errReply(Errors.unknownCmd(command.name, argStrings(command))));
       return;
     }
-    if (SUBSCRIBE_ALLOWED.has(command.name) && command.name !== "PING" && command.name !== "QUIT") {
+    if (
+      ["SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "SSUBSCRIBE", "SUNSUBSCRIBE"].includes(
+        command.name,
+      )
+    ) {
       // (P)SUBSCRIBE/(P)UNSUBSCRIBE inside MULTI would flip the connection
       // mode mid-EXEC and desync the client's reply matching (Redis rejects).
       conn.txn.error = true;
-      conn.send(errReply({
-        code: "ERR",
-        message: `${command.name} is not allowed in transactions`,
-      }));
+      conn.send(
+        errReply({
+          code: "ERR",
+          message: `${command.name} is not allowed in transactions`,
+        }),
+      );
       return;
     }
     conn.txn.queued.push(command);
@@ -228,13 +385,26 @@ export function executeCore(
   server: ServerContext,
   nowMs: number,
 ): Reply | null {
-  const handler = TABLE[command.name];
+  const handler = Object.hasOwn(TABLE, command.name) ? TABLE[command.name] : undefined;
   if (!handler) {
     return errReply(Errors.unknownCmd(command.name, argStrings(command)));
   }
+  if (!validArity(command.name, command.args.length)) return errReply(Errors.wrongArgs(command.name));
   const ctx = new CommandContext(conn, server, command.args, nowMs);
   try {
-    return handler(ctx);
+    const result = handler(ctx);
+    // Keep bounded, best-effort IDLETIME data. Do not retain credentials or values.
+    if (server.trackIdle && result?.t !== "error") {
+      const [first, last, step] = positions(command.name);
+      const access = server.access;
+      for (let i = first; i > 0 && i <= (last < 0 ? command.args.length + last : last); i += step) {
+        const key = command.args[i];
+        if (!key || key.length > 1024) continue;
+        if (access.size >= 16384) access.delete(access.keys().next().value!);
+        access.set(hashKey(ctx.physical(key)), nowMs);
+      }
+    }
+    return result;
   } catch (err) {
     return errReply(toRespError(err));
   }

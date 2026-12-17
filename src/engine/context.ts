@@ -7,6 +7,7 @@
  * so each handler stays focused on semantics.
  */
 
+import { physicalKey } from "../storage/databases";
 import type { Connection } from "../connection";
 import type { StorageEngine } from "../storage/types";
 import type { PubSubHub } from "../sidecar/pubsub";
@@ -17,6 +18,14 @@ import { Errors, NotIntegerError } from "./errors";
 
 export interface ServerContext {
   readonly storage: StorageEngine;
+  readonly databases: StorageEngine[];
+  readonly waiters: import("../sidecar/waiters").Waiters;
+  trackIdle: boolean;
+  readonly access: Map<string, number>;
+  readonly started: number;
+  readonly clients: Set<Connection>;
+  readonly port: number;
+  nextFieldExpiry: number;
   readonly hub: PubSubHub;
   readonly watch: WatchRegistry;
   readonly config: ServerConfig;
@@ -37,7 +46,11 @@ export class CommandContext {
   ) {}
 
   get storage(): StorageEngine {
-    return this.server.storage;
+    return this.server.databases[this.conn.db]!;
+  }
+
+  physical(key: Uint8Array) {
+    return this.server.databases.length === 1 ? key : physicalKey(this.conn.db, key);
   }
 
   get cmd(): string {
@@ -73,17 +86,36 @@ export class CommandContext {
 
   /** Base-10 bigint of argument `i`; throws ERR not-integer on bad input. */
   int(i: number): bigint {
-    const s = this.str(i).trim();
-    if (!/^[+-]?\d+$/.test(s)) throw new NotIntegerError();
-    return BigInt(s);
+    const s = this.str(i);
+    if (s.length > 20 || !/^(?:0|-?[1-9]\d*)$/.test(s)) throw new NotIntegerError();
+    const n = BigInt(s);
+    if (BigInt.asIntN(64, n) !== n) throw new NotIntegerError();
+    return n;
   }
 
   /** Finite float of argument `i`; throws ERR not-float on bad input. */
   float(i: number): number {
     const s = this.str(i).trim();
     const n = Number(s);
-    if (s.length === 0 || Number.isNaN(n)) throw Errors.notFloat();
+    if (s.length === 0 || !Number.isFinite(n)) throw Errors.notFloat();
     return n;
+  }
+
+  /** Run a nonblocking attempt, registering the socket only on an empty result. */
+  wait(
+    keys: Uint8Array[],
+    ms: number | undefined,
+    attempt: (now: number) => import("../resp/types").Reply | null,
+  ) {
+    const ready = attempt(this.nowMs);
+    if (ready) return ready;
+    if (ms === undefined || this.conn.executing) return { t: "null" } as const;
+    return this.server.waiters.block(
+      this.conn,
+      keys.map((k) => this.physical(k)),
+      ms,
+      attempt,
+    );
   }
 
   /** Require at least `n` arguments (excluding command name). */

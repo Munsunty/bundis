@@ -5,6 +5,7 @@
  * stalls during connect: HELLO, AUTH, SELECT, PING, INFO, QUIT, CLIENT, ECHO.
  */
 
+import { version } from "../../package.json";
 import { R, type Reply } from "../resp/types";
 import { Errors } from "../engine/errors";
 import type { CommandContext } from "../engine/context";
@@ -29,6 +30,7 @@ export function hello(ctx: CommandContext): Reply {
       ctx.conn.authed = true;
       i += 3;
     } else if (opt === "SETNAME") {
+      if (/[^!-~]/.test(ctx.str(i + 1))) throw Errors.syntax();
       ctx.conn.name = ctx.str(i + 1);
       i += 2;
     } else {
@@ -43,6 +45,7 @@ export function hello(ctx: CommandContext): Reply {
 /** AUTH [user] pass */
 export function auth(ctx: CommandContext): Reply {
   ctx.requireArgc(1);
+  if (ctx.argc > 2) throw Errors.wrongArgs(ctx.cmd);
   const pass = ctx.argc >= 2 ? ctx.str(1) : ctx.str(0);
   if (ctx.server.config.password === null) {
     // No password configured: Redis errors, but we stay lenient and accept.
@@ -55,16 +58,16 @@ export function auth(ctx: CommandContext): Reply {
 }
 
 export function ping(ctx: CommandContext): Reply {
+  if (ctx.argc > 1) throw Errors.wrongArgs("ping");
   if (ctx.argc >= 1) return R.bulk(ctx.arg(0));
   return R.simple("PONG");
 }
 
 export function select(ctx: CommandContext): Reply {
-  // Single logical DB (CLAUDE.md scope): index 0 is accepted, anything else is
-  // an honest error — silently mapping /1 onto /0's data would clobber it.
   ctx.requireExactArgc(1);
   const idx = Number(ctx.int(0));
-  if (idx !== 0) return R.error("ERR", "DB index is out of range");
+  if (idx < 0 || idx >= ctx.server.databases.length) return R.error("ERR", "DB index is out of range");
+  ctx.conn.db = idx;
   return R.ok();
 }
 
@@ -84,22 +87,43 @@ export function info(ctx: CommandContext): Reply {
     "# Server",
     "redis_version:7.4.0",
     "redis_mode:standalone",
+    "bundis_version:" + version,
     "run_id:bundis",
-    "tcp_port:" + ctx.server.config.port,
+    "tcp_port:" + ctx.server.port,
     "",
     "# Clients",
-    "connected_clients:1",
+    "connected_clients:" + ctx.server.clients.size,
+    "blocked_clients:" + ctx.server.waiters.size,
     "",
     "# Memory",
     `used_memory:${process.memoryUsage().rss}`,
     `maxmemory:${ctx.server.config.maxMemoryBytes}`,
     "maxmemory_policy:noeviction", // data lives in SQLite; only caches evict
     "",
-    "# Keyspace",
-    `db0:keys=${ctx.storage.dbsize(ctx.nowMs)},expires=0,avg_ttl=0`,
-    "",
   ];
-  const stats = (ctx.storage as { stats?: () => Record<string, number> }).stats?.();
+  const sections = new Set(Array.from({ length: ctx.argc }, (_, i) => ctx.upper(i)));
+  const all =
+    !sections.size || sections.has("ALL") || sections.has("DEFAULT") || sections.has("EVERYTHING");
+  if (all || sections.has("KEYSPACE")) {
+    lines.push("# Keyspace");
+    ctx.server.storage
+      .keyspace(ctx.nowMs, ctx.server.databases.length)
+      .forEach(({ keys, expires, ttlSum }, i) => {
+        if (keys)
+          lines.push(
+            "db" +
+              i +
+              ":keys=" +
+              keys +
+              ",expires=" +
+              expires +
+              ",avg_ttl=" +
+              (expires ? Math.round(ttlSum / expires) : 0),
+          );
+      });
+    lines.push("");
+  }
+  const stats = (ctx.server.storage as { stats?: () => Record<string, number> }).stats?.();
   if (stats) {
     lines.push(
       "# Cache",
@@ -119,26 +143,81 @@ export function info(ctx: CommandContext): Reply {
     for (const [k, v] of Object.entries(maint.status(ctx.nowMs))) lines.push(`${k}:${v}`);
     lines.push("");
   }
-  return R.verbatim("txt", lines.join("\r\n"));
+  let selected = false;
+  return R.verbatim(
+    "txt",
+    lines
+      .filter((line) => {
+        if (line.startsWith("# ")) selected = sections.has(line.slice(2).toUpperCase());
+        return all || selected;
+      })
+      .join("\r\n"),
+  );
 }
 
 /** CLIENT SETINFO/SETNAME/GETNAME/ID/... — lenient, returns sensible replies. */
 export function client(ctx: CommandContext): Reply {
   const sub = ctx.upper(0);
+  const row = (conn: typeof ctx.conn) =>
+    "id=" +
+    conn.id +
+    " name=" +
+    conn.name +
+    " db=" +
+    conn.db +
+    " sub=" +
+    conn.channels.size +
+    " psub=" +
+    conn.patterns.size +
+    " ssub=" +
+    conn.shards.size +
+    " resp=" +
+    conn.proto;
   switch (sub) {
+    case "LIST": {
+      let clients = [...ctx.server.clients];
+      if (ctx.argc > 1) {
+        if (ctx.upper(1) === "ID") {
+          ctx.requireArgc(3);
+          const ids = new Set(Array.from({ length: ctx.argc - 2 }, (_, i) => Number(ctx.int(i + 2))));
+          clients = clients.filter((c) => ids.has(c.id));
+        } else if (ctx.upper(1) === "TYPE") {
+          ctx.requireExactArgc(3);
+          const type = ctx.upper(2);
+          if (type === "NORMAL" || type === "PUBSUB")
+            clients = clients.filter((c) => c.inSubscribeMode() === (type === "PUBSUB"));
+          else if (["MASTER", "SLAVE", "REPLICA"].includes(type)) clients = [];
+          else throw Errors.syntax();
+        } else throw Errors.syntax();
+      }
+      return R.verbatim("txt", clients.map((c) => row(c) + "\n").join(""));
+    }
+    case "UNBLOCK": {
+      if (ctx.argc !== 2 && ctx.argc !== 3) throw Errors.syntax();
+      const id = Number(ctx.int(1));
+      const mode = ctx.argc === 3 ? ctx.upper(2) : "TIMEOUT";
+      if (mode !== "TIMEOUT" && mode !== "ERROR") throw Errors.syntax();
+      const conn = [...ctx.server.clients].find((c) => c.id === id);
+      return R.int(conn && ctx.server.waiters.unblock(conn, mode === "ERROR") ? 1 : 0);
+    }
     case "SETNAME":
-      ctx.conn.name = ctx.argc >= 2 ? ctx.str(1) : "";
+      ctx.requireExactArgc(2);
+      if (/[^!-~]/.test(ctx.str(1))) throw Errors.syntax();
+      ctx.conn.name = ctx.str(1);
       return R.ok();
     case "GETNAME":
-      return R.bulk(ctx.conn.name || "");
+      ctx.requireExactArgc(1);
+      return R.bulk(ctx.conn.name || null);
     case "ID":
+      ctx.requireExactArgc(1);
       return R.int(ctx.conn.id);
     case "SETINFO":
       return R.ok();
     case "INFO":
-      return R.bulk(`id=${ctx.conn.id} name=${ctx.conn.name}`);
+      ctx.requireExactArgc(1);
+      return R.verbatim("txt", row(ctx.conn) + "\n");
     default:
-      return R.ok();
+      return R.error("ERR", "Unknown subcommand or wrong number of arguments for CLIENT");
   }
 }
 
@@ -147,7 +226,7 @@ export function client(ctx: CommandContext): Reply {
 function helloMap(ctx: CommandContext): Reply {
   return R.map([
     [R.bulk("server"), R.bulk("bundis")],
-    [R.bulk("version"), R.bulk("0.1.0")],
+    [R.bulk("version"), R.bulk(version)],
     [R.bulk("proto"), R.int(ctx.conn.proto)],
     [R.bulk("id"), R.int(ctx.conn.id)],
     [R.bulk("mode"), R.bulk("standalone")],
