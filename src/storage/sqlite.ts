@@ -120,9 +120,10 @@ export class SqliteStorage implements StorageEngine {
         throw new Error(
           `database "${path}" is already in use by another bundis process ` +
             "(the single-writer contract forbids sharing one .db file)",
+          { cause: err },
         );
       }
-      throw new Error(`cannot open database "${path}": ${msg}`);
+      throw new Error(`cannot open database "${path}": ${msg}`, { cause: err });
     }
   }
 
@@ -1299,7 +1300,7 @@ export class SqliteStorage implements StorageEngine {
    * of blocking on the worker's write lock or silently diverging from the
    * buffer. Every data statement goes through {@link #stmt}, so this covers all
    * of them. Classification comes from `Statement.readonly`
-   * (sqlite3_stmt_readonly, Bun >= 1.4.4); older Bun skips the check.
+   * (sqlite3_stmt_readonly).
    */
   setWriteGuard(forbidWrites: (() => boolean) | null): void {
     this.#writeGuard = forbidWrites;
@@ -1311,8 +1312,7 @@ export class SqliteStorage implements StorageEngine {
       s = this.#db.query(sql);
       this.#stmtCache.set(sql, s);
     }
-    // `Statement.readonly` exists from Bun 1.4.4 (undefined before → `=== false`
-    // skips the check). Read structurally: a consumer typechecking bundis's
+    // Read `Statement.readonly` structurally: a consumer typechecking bundis's
     // sources against older bun-types must still compile.
     if (
       this.#writeGuard !== null &&

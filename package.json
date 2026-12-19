@@ -1,13 +1,13 @@
 {
   "name": "bundis",
-  "version": "0.6.0",
+  "version": "0.6.5",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Munsunty/bundis.git"
   },
   "module": "src/index.ts",
   "devDependencies": {
-    "@types/bun": "1.4.5"
+    "@types/bun": "1.5.0"
   },
   "peerDependencies": {
     "typescript": "^5"
@@ -20,7 +20,7 @@
   },
   "description": "RESP3-compatible server backed by SQLite — works with the stock Bun.RedisClient",
   "engines": {
-    "bun": ">=1.1.0"
+    "bun": ">=1.5.0"
   },
   "files": [
     "src",
@@ -46,7 +46,9 @@
     "dev": "bun --watch run src/cli.ts",
     "test": "bun test",
     "test:worker": "BUNDIS_TEST_MAINTENANCE=worker bun test tests/contract",
-    "typecheck": "bun x tsc --noEmit && bun x tsc --noEmit -p tsconfig.consumer.json"
+    "typecheck": "bun x tsc --noEmit && bun x tsc --noEmit -p tsconfig.consumer.json",
+    "check": "bun check --no-script && bun check --no-script -p tsconfig.consumer.json",
+    "lint": "bun lint --no-script"
   },
   "type": "module",
   "dependencies": {

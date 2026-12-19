@@ -317,44 +317,10 @@ describe.skipIf(!REDIS_URL)("differential: real Redis vs bundis", () => {
       ] as [string, string, ...string[]][]) {
         const key = prefix + name;
         touched.add(key);
-        const data = await rawDump(h.port, name);
-        expect(await real.send("RESTORE", [key, "0", data as unknown as string, "REPLACE"])).toBe("OK");
+        const data = (await h.client.dump(name))!;
+        expect(await real.send("RESTORE", [key, "0", data, "REPLACE"])).toBe("OK");
         expect(await real.send(cmd, [key, ...args])).toEqual(await run(cmd, name, ...args));
       }
     },
   );
 });
-
-// Bun 1.4.5 decodes DUMP as UTF-8. Read the binary RESP bulk reply directly.
-function rawDump(port: number, key: string): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    let data = Buffer.alloc(0);
-    Bun.connect({
-      hostname: "127.0.0.1",
-      port,
-      socket: {
-        open(sock) {
-          sock.write("DUMP " + key + "\r\n");
-        },
-        data(sock, chunk) {
-          data = Buffer.concat([data, chunk]);
-          const end = data.indexOf("\r\n");
-          if (end < 0) return;
-          if (data[0] !== 36) {
-            reject(new Error(data.toString()));
-            sock.end();
-            return;
-          }
-          const n = Number(data.subarray(1, end).toString());
-          if (data.length >= end + 4 + n) {
-            resolve(data.subarray(end + 2, end + 2 + n));
-            sock.end();
-          }
-        },
-        error(_, error) {
-          reject(error);
-        },
-      },
-    }).catch(reject);
-  });
-}

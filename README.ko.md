@@ -4,7 +4,7 @@
 
 **Bun 앱 안에서 Redis 호환 서버를 실행**하고, 기존 [`Bun.RedisClient`](https://bun.com/docs/runtime/redis)로 접속합니다. 별도 Redis 설치나 컨테이너 없이 SQLite에 캐시, 세션, 카운터, 작업 큐를 저장하고 Pub/Sub으로 메시지를 주고받을 수 있습니다.
 
-**DB 파일 하나당 서버 인스턴스 하나**를 사용합니다. **Bun 1.4.5**와 RESP3 환경에서 검증했습니다.
+**DB 파일 하나당 서버 인스턴스 하나**를 사용합니다. **Bun 1.5.0** 이상이 필요하며, Bun 1.5.0과 RESP3 환경에서 검증했습니다.
 
 [빠른 시작](#빠른-시작) · [성능](#성능) · [호환 범위](#호환-범위) · [설정](#설정) · [운영](#운영) · [테스트](#테스트)
 
@@ -14,7 +14,7 @@
 bun add bundis
 ```
 
-이 문서는 bundis **0.6.0** 기준입니다. 이전 버전을 설치했다면 예제를 실행하기 전에 해당 버전이 지원하는 명령과 설정을 확인하세요.
+이 문서는 bundis **0.6.5** 기준입니다. 이전 버전을 설치했다면 예제를 실행하기 전에 해당 버전이 지원하는 명령과 설정을 확인하세요.
 
 ```ts
 import { RedisClient } from "bun";
@@ -67,7 +67,7 @@ CLI는 준비가 끝나면 표준 출력에 `bundis:ready` 이벤트를 JSON 한
 
 ## 성능
 
-2026년 12월 17일에 Bun 1.4.5, Apple M5(10코어), 메모리 24 GiB에서 이 저장소의 개발 버전을 측정했습니다. 두 방식 모두 루프백 TCP, 파일 기반 SQLite WAL, 64 MiB 핫 캐시를 사용했습니다.
+2026년 12월 17일에 Bun 1.4.5, Apple M5(10코어), 메모리 24 GiB에서 이 저장소의 개발 버전을 측정했습니다. 두 방식 모두 루프백 TCP, 파일 기반 SQLite WAL, 64 MiB 핫 캐시를 사용했습니다. bundis 0.6.5와 Bun 1.5.0 기준으로는 아직 다시 측정하지 않았습니다.
 
 | 실행 방식 | GET 적중(건/초) | SET 덮어쓰기(건/초) | 단건 GET p50 / p99 | 단건 SET p50 / p99 |
 |---|---:|---:|---:|---:|
@@ -89,27 +89,29 @@ CLI는 준비가 끝나면 표준 출력에 `bundis:ready` 이벤트를 JSON 한
 
 ## 호환 범위
 
-[명령 목록 테스트](https://github.com/Munsunty/bundis/blob/main/tests/contract/compatibility.test.ts)에서 Bun 1.4.5의 **명령 메서드 203개**에 해당하는 [서버 처리 함수](./src/dispatcher.ts)와 [인자 수 검사](./src/engine/arity.ts)가 있는지 확인합니다. 서버에 등록된 명령은 총 **216개**입니다. `getBuffer()`는 `GET`을 사용하고, 연결 관리 메서드와 `send()` 자체는 별도 명령으로 세지 않습니다. 명령별 세부 옵션, 오류 메시지, 반환값은 Redis와 차이가 날 수 있습니다.
+[명령 목록 테스트](https://github.com/Munsunty/bundis/blob/main/tests/contract/compatibility.test.ts)에서 Bun 1.5.0의 **명령 메서드 204개**에 해당하는 [서버 처리 함수](./src/dispatcher.ts)와 [인자 수 검사](./src/engine/arity.ts)가 있는지 확인합니다. 서버에 등록된 명령은 총 **217개**입니다. `getBuffer()`는 `GET`을 사용하고, 연결 관리 메서드와 `send()` 자체는 별도 명령으로 세지 않습니다. 명령별 세부 옵션, 오류 메시지, 반환값은 Redis와 차이가 날 수 있습니다.
 
 | 영역 | 주요 기능 |
 |---|---|
-| 문자열과 키 | 조건부 `SET`, `GETEX`, `MGET`, `MSET`, 카운터, `SCAN`, `COPY`, `RENAME`, `DUMP`, 만료 시간 |
+| 문자열과 키 | 조건부 `SET`, `GETEX`, `MGET`, `MSET`, 카운터, `SCAN`, `COPY`, `RENAME`, `DUMP`, `RESTORE`, 만료 시간 |
 | 해시 | `HSCAN`, `HSETEX`, `HGETEX`, `HGETDEL`, 필드별 만료 설정과 해제 |
 | 리스트와 집합 | 블로킹 팝과 이동, 합집합과 교집합, 순위·점수·사전순 범위 조회, `SORT` |
 | 스트림 | `XADD`, `XREADGROUP`, 미확인 메시지 조회, 수신 확인, 재할당, 길이 제한 |
 | 메시지와 트랜잭션 | 채널·패턴·샤드 Pub/Sub, `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
-| 바이너리와 분석 | `getBuffer()`, 비트맵, `BITFIELD`, `LCS`, 위치 검색, HyperLogLog |
+| 바이너리와 분석 | `{ buffer: true }` 응답, 비트맵, `BITFIELD`, `LCS`, 위치 검색, HyperLogLog |
 | Lua | `EVAL`, `EVALSHA`, `SCRIPT`, `FUNCTION`, `FCALL` |
 | 서버 | `HELLO`, `AUTH`, `SELECT`, `INFO`, `CLIENT`, `COMMAND`, `CONFIG`, `MAINT` |
 
-Bun 1.4.5에 전용 메서드가 없는 명령은 `await client.send("INCREX", ["hits", "EX", "60", "ENX"])`처럼 호출합니다. 구독, 블로킹 읽기, 독립적인 트랜잭션에는 각각 별도 연결을 사용하세요. 블로킹 중에는 후속 명령을 순서대로 최대 8 MiB까지 보관합니다. 유한 대기 시간의 상한은 2,147,483,647ms입니다.
+`await client.increx("hits", "EX", 60, "ENX")`는 카운터를 올리고, 만료 시간이 없을 때만 60초 만료를 설정합니다. `RESTORE`처럼 전용 메서드가 없는 명령은 `send()`로 호출합니다. 저장한 바이트를 `Buffer`로 읽으려면 `await client.hget("images", "logo", { buffer: true })`처럼 마지막 인자로 `{ buffer: true }`를 전달하세요.
+
+연결이 끊겼다가 다시 이어지면 클라이언트는 선택했던 DB로 돌아가고 채널을 다시 구독합니다. 패턴 구독은 복원하지 않습니다. 구독, 블로킹 읽기, 독립적인 트랜잭션에는 각각 별도 연결을 사용하세요. 블로킹 중에는 후속 명령을 순서대로 최대 8 MiB까지 보관합니다. 유한 대기 시간의 상한은 2,147,483,647ms입니다.
 
 ### 전환 전에 확인할 제약
 
 - **단일 인스턴스**로 동작합니다. 복제, Cluster, Sentinel, 자동 장애 조치, 사용자별 ACL은 지원하지 않습니다. `WAIT`의 복제본 수는 0이고 `DEBUG`는 비활성화됩니다. `OBJECT`와 `LASTSAVE`는 근삿값을 반환합니다. 관리 명령은 일부 옵션만 지원합니다. `CONFIG SET`은 `maint-*`만 실제로 변경하며, 다른 설정은 `OK`를 반환해도 반영되지 않을 수 있습니다.
 - **신뢰할 수 있는 Lua 스크립트만** 실행하세요. 필요할 때 JavaScript 패키지 `fengari-web`을 불러오며 호출마다 제한된 Lua 5.3 환경을 만듭니다. `redis.call`, `redis.pcall`, `KEYS`, `ARGV`, 기본 `cjson`을 지원합니다. Redis의 Lua 5.1과 라이브러리, 숫자 처리, 플래그가 다를 수 있습니다. 소스 크기는 1 MiB, 실행량은 약 50만 명령으로 제한하지만 메모리와 개별 명령의 실행 시간은 격리되지 않습니다. 클라이언트를 신뢰할 수 없다면 `scripting: false`로 끄세요. 스크립트 캐시는 최대 1,024개이며 재시작 시 사라집니다. 등록 함수는 파일 DB에 유지됩니다.
 - **큰 컬렉션**은 작업량에 주의하세요. 스트림과 소비자 그룹은 SQLite BLOB 하나에 저장되므로 수정할 때 전체를 다시 씁니다. `MAXLEN`이나 `XTRIM`으로 길이를 제한하세요. 일부 리스트 수정, 멤버 순회, 집합 연산, 위치 검색은 전체 컬렉션을 메모리에 올립니다. 키 공간 `SCAN`은 서버당 커서를 최대 4,096개 유지합니다.
-- **데이터 이동** 시 `DUMP`는 Redis 바이너리를 반환하지만 Bun 1.4.5가 응답을 문자열로 해석할 수 있습니다. 내보낼 때는 바이너리를 보존하는 리더를 사용하세요. 일반 `RESTORE` 명령은 지원하지 않습니다. SQLite 백업은 별도로 관리하세요.
+- **데이터 이동** 시 `DUMP`는 Redis 바이너리를 반환하고 `client.dump()`는 이를 `Buffer`로 받습니다. `RESTORE`는 bundis가 만든 페이로드를 읽으며 `REPLACE`와 `ABSTTL`을 지원합니다. `IDLETIME`과 `FREQ`는 받기만 하고 사용하지 않습니다. Redis의 압축 인코딩(listpack, intset, quicklist, 압축되거나 정수로 인코딩된 문자열)은 `ERR Bad data format`으로 거부하므로 Redis에서 받은 덤프는 대부분 읽지 못합니다. SQLite 백업은 별도로 관리하세요.
 
 ## 설정
 
@@ -137,7 +139,7 @@ Bun 1.4.5에 전용 메서드가 없는 명령은 `await client.send("INCREX", [
 
 기본 주소는 루프백입니다. 네트워크와 소켓 접근 권한을 제한하고 외부 연결에는 TLS와 비밀번호를 설정하세요. 비밀번호를 설정하면 `server.url`에 포함되므로 로그에 남기지 마세요. 사설 인증 기관을 사용하면 클라이언트의 `tls` 옵션에 CA 인증서를 전달합니다.
 
-기존 파일은 단일 DB 키 형식을 유지합니다. 논리 DB를 여러 개 사용하려면 **빈 파일**에서 시작하고 다시 열 때 같은 개수를 지정하세요. `databases: 16`으로 시작했다면 TCP에서 `new RedisClient(server.url + "/2")`로 DB 2에 연결하거나 `await client.send("SELECT", ["2"])`를 실행할 수 있습니다. `FLUSHDB`는 현재 DB만, `FLUSHALL`은 모든 DB를 비웁니다. 채널과 등록 함수는 DB 간에 공유됩니다.
+기존 파일은 단일 DB 키 형식을 유지합니다. 논리 DB를 여러 개 사용하려면 **빈 파일**에서 시작하고 다시 열 때 같은 개수를 지정하세요. `databases: 16`으로 시작했다면 TCP에서 `new RedisClient(server.url + "/2")`로 DB 2에 연결하거나 `await client.send("SELECT", ["2"])`를 실행할 수 있습니다. `FLUSHDB`는 현재 DB만, `FLUSHALL`은 모든 DB를 비웁니다. 채널과 등록 함수는 DB 간에 공유됩니다. URL에 지정한 DB가 서버에 없으면 `connect()`가 `ERR DB index is out of range`로 실패합니다.
 
 ## 운영
 
@@ -192,9 +194,10 @@ bun install
 REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file test
 REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file run test:worker
 bun run typecheck
+bun run lint
 ```
 
-실제 Redis와 비교하려면 테스트용 Redis 8.2 인스턴스를 사용하세요. 이 테스트는 고유 접두사가 붙은 키를 쓰고 Lua 실행, 메시지 발행, 바이너리 복원을 수행한 뒤 테스트 키를 삭제합니다. `BUNDIS_TEST_REDIS_URL`이 없으면 `REDIS_URL`을 사용합니다.
+`bun run check`는 Bun 내장 검사기로 같은 타입 검사를 실행합니다. 실제 Redis와 비교하려면 테스트용 Redis 8.2 인스턴스를 사용하세요. 이 테스트는 고유 접두사가 붙은 키를 쓰고 Lua 실행, 메시지 발행, 바이너리 복원을 수행한 뒤 테스트 키를 삭제합니다. `BUNDIS_TEST_REDIS_URL`이 없으면 `REDIS_URL`을 사용합니다.
 
 ```sh
 BUNDIS_TEST_REDIS_URL=redis://127.0.0.1:6379 BUNDIS_TEST_REDIS8=1 \

@@ -96,10 +96,26 @@ export class Connection {
     this.#flush();
   }
 
-  /** Flush any corked replies, then close the socket (QUIT path). */
+  /** True once the socket is closing or closed: no further reply can be delivered. */
+  get closed(): boolean {
+    return this.#closed;
+  }
+
+  /**
+   * Deliver everything still owed to this client, then close (QUIT, fatal
+   * protocol error, oversized blocked pipeline). Bytes that did not fit the
+   * socket buffer leave with the close: `socket.end(data)` sends the whole
+   * chunk ahead of the FIN (Bun >= 1.5), so a large reply in front of QUIT is
+   * not cut short.
+   */
   end(): void {
-    this.uncork();
-    this.socket.end();
+    if (this.#closed) return;
+    const tail = this.#outbox.slice();
+    // The writer view stays valid: a closed connection never serializes again.
+    if (this.#writer.length > 0) tail.push(this.#writer.take());
+    this.markClosed();
+    if (tail.length === 0) this.socket.end();
+    else this.socket.end(tail.length === 1 ? tail[0]! : Buffer.concat(tail));
   }
 
   /** Serialize a reply into the shared writer, honoring cork + backpressure. */
@@ -125,6 +141,11 @@ export class Connection {
       return;
     }
     const written = this.socket.write(bytes);
+    if (written < 0) {
+      // The socket takes no more writes (ended or closed); -1 is not a length.
+      this.markClosed();
+      return;
+    }
     if (written < bytes.length) {
       this.#queue(bytes.slice(written));
     }
@@ -151,6 +172,10 @@ export class Connection {
     while (this.#outbox.length > 0 && !this.#closed) {
       const chunk = this.#outbox[0]!;
       const written = this.socket.write(chunk);
+      if (written < 0) {
+        this.markClosed(); // ended or closed while backpressured
+        return;
+      }
       this.#outboxBytes -= written;
       this.#guard.sub(written);
       if (written < chunk.length) {

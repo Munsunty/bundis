@@ -4,7 +4,7 @@
 
 Run a Redis-compatible server **inside a Bun application**. Connect with the standard [`Bun.RedisClient`](https://bun.com/docs/runtime/redis) and store data in SQLite. One application can own its cache, sessions, counters, queues and Pub/Sub channels without installing Redis or running a container.
 
-Designed for **one server per database file**. Tested with **Bun 1.4.5** over RESP3.
+Designed for **one server per database file**. Requires **Bun 1.5.0** or later. Tested with Bun 1.5.0 over RESP3.
 
 [Quick start](#quick-start) · [Performance](#performance) · [Compatibility](#compatibility) · [Configuration](#configuration) · [Operations](#operations) · [Testing](#testing)
 
@@ -14,7 +14,7 @@ Designed for **one server per database file**. Tested with **Bun 1.4.5** over RE
 bun add bundis
 ```
 
-This guide covers bundis **0.6.0**. If you installed an earlier version, check its command and configuration support before using the examples below.
+This guide covers bundis **0.6.5**. If you installed an earlier version, check its command and configuration support before using the examples below.
 
 ```ts
 import { RedisClient } from "bun";
@@ -67,7 +67,7 @@ The CLI writes one JSON readiness event (`bundis:ready`) to stdout and logs to s
 
 ## Performance
 
-Measured on 17 December 2026 with Bun 1.4.5 on an Apple M5 (10 cores, 24 GiB). Both modes ran the development source over loopback TCP with file-backed SQLite WAL and a 64 MiB hot cache.
+Measured on 17 December 2026 with Bun 1.4.5 on an Apple M5 (10 cores, 24 GiB). Both modes ran the development source over loopback TCP with file-backed SQLite WAL and a 64 MiB hot cache. These numbers have not been re-measured for bundis 0.6.5 on Bun 1.5.0.
 
 | Mode | GET hits/s | SET overwrites/s | Single GET p50 / p99 | Single SET p50 / p99 |
 |---|---:|---:|---:|---:|
@@ -89,27 +89,29 @@ Additional measurements with `spawnServer()`
 
 ## Compatibility
 
-The [inventory test](https://github.com/Munsunty/bundis/blob/main/tests/contract/compatibility.test.ts) checks that all **203 command methods** on Bun 1.4.5 have a [server handler](./src/dispatcher.ts) and [argument count checks](./src/engine/arity.ts). The server recognizes **216 commands** in total. `getBuffer()` uses `GET`. Connection helpers and `send()` have no separate wire command. Coverage counts command names. Individual options, errors and return values can differ from Redis.
+The [inventory test](https://github.com/Munsunty/bundis/blob/main/tests/contract/compatibility.test.ts) checks that all **204 command methods** on Bun 1.5.0 have a [server handler](./src/dispatcher.ts) and [argument count checks](./src/engine/arity.ts). The server recognizes **217 commands** in total. `getBuffer()` uses `GET`. Connection helpers and `send()` have no separate wire command. Coverage counts command names. Individual options, errors and return values can differ from Redis.
 
 | Area | Examples |
 |---|---|
-| Strings and keys | Conditional `SET`, `GETEX`, `MGET`, `MSET`, counters, `SCAN`, `COPY`, `RENAME`, `DUMP`, TTLs |
+| Strings and keys | Conditional `SET`, `GETEX`, `MGET`, `MSET`, counters, `SCAN`, `COPY`, `RENAME`, `DUMP`, `RESTORE`, TTLs |
 | Hashes | `HSCAN`, `HSETEX`, `HGETEX`, `HGETDEL`, field expiration and persistence |
 | Lists, sets and sorted sets | Blocking pops and moves, unions, intersections, rank, score and lexicographic ranges, `SORT` |
 | Streams | `XADD`, `XREADGROUP`, pending entries, acknowledgements, claims and trimming |
 | Messaging and transactions | Channel, pattern and shard Pub/Sub, `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` |
-| Binary and analytics | `getBuffer()`, bitmaps, `BITFIELD`, `LCS`, GEO search, HyperLogLog |
+| Binary and analytics | `{ buffer: true }` replies, bitmaps, `BITFIELD`, `LCS`, GEO search, HyperLogLog |
 | Lua | `EVAL`, `EVALSHA`, `SCRIPT`, `FUNCTION`, `FCALL` |
 | Server | `HELLO`, `AUTH`, `SELECT`, `INFO`, `CLIENT`, `COMMAND`, `CONFIG`, `MAINT` |
 
-Use `send()` for commands without a dedicated method in Bun 1.4.5. For example, `await client.send("INCREX", ["hits", "EX", "60", "ENX"])` increments a counter and sets a 60-second expiry only if it has no expiry yet. Use separate connections for subscriptions, blocking reads and independent transactions. Blocked connections queue later commands in order, up to 8 MiB. The maximum finite blocking timeout is 2,147,483,647 ms.
+`await client.increx("hits", "EX", 60, "ENX")` increments a counter and sets a 60-second expiry only if it has no expiry yet. Use `send()` for commands without a dedicated method, such as `RESTORE`. Pass `{ buffer: true }` as the last argument to read stored bytes as a `Buffer`, for example `await client.hget("images", "logo", { buffer: true })`.
+
+After a dropped connection, the client returns to the database it selected and subscribes to its channels again. It does not restore pattern subscriptions. Use separate connections for subscriptions, blocking reads and independent transactions. Blocked connections queue later commands in order, up to 8 MiB. The maximum finite blocking timeout is 2,147,483,647 ms.
 
 ### Limits to check before migrating
 
 - **Single instance.** No replication, Cluster, Sentinel, automatic failover or per-user ACLs. `WAIT` has zero replicas. `DEBUG` is disabled. `OBJECT` and `LASTSAVE` are approximations. Administrative commands support a subset of Redis options. Only `maint-*` settings change via `CONFIG SET`. Other settings can return `OK` without taking effect.
 - **Trusted scripts.** The JavaScript dependency `fengari-web` loads on demand. Each invocation uses a restricted Lua 5.3 state with `redis.call`, `redis.pcall`, `KEYS`, `ARGV` and basic `cjson`. Redis Lua 5.1 libraries, numeric behavior and flags can differ. A 1 MiB text limit and roughly 500,000 instructions per invocation do not isolate memory or limit time inside commands. Set `scripting: false` if clients are untrusted. The volatile cache holds up to 1,024 scripts. Stored functions persist in file databases.
 - **Large collections.** Each stream and its consumer groups share one SQLite blob, rewritten on mutation. Bound the length with `MAXLEN` or `XTRIM`. Some list edits, member scans, set operations and geo queries load the entire collection. Keyspace `SCAN` retains up to 4,096 cursor tokens per server.
-- **Data exchange.** `DUMP` emits binary Redis payloads. Bun 1.4.5 can decode that reply as text. Use a binary-safe reader for exports. Bundis has no general `RESTORE` command. Back up SQLite separately.
+- **Data exchange.** `DUMP` emits binary Redis payloads, which `client.dump()` returns as a `Buffer`. `RESTORE` reads payloads written by bundis, with `REPLACE` and `ABSTTL`. It accepts `IDLETIME` and `FREQ` and ignores them. It refuses Redis's compact encodings (listpack, intset, quicklist, compressed or integer-encoded strings) with `ERR Bad data format`, so most dumps taken from Redis do not load. Back up SQLite separately.
 
 ## Configuration
 
@@ -137,7 +139,7 @@ Pass options directly to `embedServer` and `spawnServer`. Both read `REDIS_PASSW
 
 The default endpoint listens on loopback. Restrict network and socket access. Configure TLS and a password for network connections. The returned `server.url` includes any password, so keep it out of logs. For a private certificate authority, supply the CA to the client's `tls` option.
 
-Existing files keep their single-DB key layout. Enable multiple logical databases on an **empty file** and reopen it with the same count. With `databases: 16`, use `new RedisClient(server.url + "/2")` on TCP or `await client.send("SELECT", ["2"])`. `FLUSHDB` clears the selected database and `FLUSHALL` clears every database. Channels and stored functions are shared.
+Existing files keep their single-DB key layout. Enable multiple logical databases on an **empty file** and reopen it with the same count. With `databases: 16`, use `new RedisClient(server.url + "/2")` on TCP or `await client.send("SELECT", ["2"])`. `FLUSHDB` clears the selected database and `FLUSHALL` clears every database. Channels and stored functions are shared. If the URL names a database that the server does not have, `connect()` rejects with `ERR DB index is out of range`.
 
 ## Operations
 
@@ -192,9 +194,10 @@ bun install
 REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file test
 REDIS_URL='' BUNDIS_TEST_REDIS_URL='' bun --no-env-file run test:worker
 bun run typecheck
+bun run lint
 ```
 
-The optional differential suite uses a disposable Redis 8.2 instance. It writes prefixed keys, runs Lua, publishes a message, restores binary dumps and removes its keys. `REDIS_URL` is a fallback when `BUNDIS_TEST_REDIS_URL` is unset.
+`bun run check` runs the same type checks with Bun's built-in checker. The optional differential suite uses a disposable Redis 8.2 instance. It writes prefixed keys, runs Lua, publishes a message, restores binary dumps and removes its keys. `REDIS_URL` is a fallback when `BUNDIS_TEST_REDIS_URL` is unset.
 
 ```sh
 BUNDIS_TEST_REDIS_URL=redis://127.0.0.1:6379 BUNDIS_TEST_REDIS8=1 \

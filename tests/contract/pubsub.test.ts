@@ -25,6 +25,16 @@ describe("pub/sub", () => {
     expect(received).toEqual([{ msg: "hello", channel: "news" }]);
   });
 
+  test("PUBLISH takes a buffer or a number as the message", async () => {
+    const sub = await h.makeClient();
+    const received: string[] = [];
+    await sub.subscribe("ch", (msg: string) => void received.push(msg));
+    expect(await h.client.publish("ch", Buffer.from("héllo"))).toBe(1);
+    expect(await h.client.publish("ch", 42)).toBe(1);
+    await sleep(50);
+    expect(received).toEqual(["héllo", "42"]);
+  });
+
   test("pattern subscriptions match by glob (delivery count)", async () => {
     const sub = await h.makeClient();
     await sub.send("PSUBSCRIBE", ["news.*"]);

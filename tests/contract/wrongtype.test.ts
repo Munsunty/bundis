@@ -31,27 +31,27 @@ describe("WRONGTYPE semantics", () => {
 
   test("list ops on string/zset keys error with WRONGTYPE", async () => {
     await h.client.set("str", "v");
-    expect(h.client.send("LPUSH", ["str", "a"])).rejects.toThrow(/WRONGTYPE/);
-    expect(h.client.send("LRANGE", ["str", "0", "-1"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("LPUSH", ["str", "a"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("LRANGE", ["str", "0", "-1"])).rejects.toThrow(/WRONGTYPE/);
     await h.client.send("ZADD", ["z", "1", "a"]);
-    expect(h.client.send("RPUSH", ["z", "a"])).rejects.toThrow(/WRONGTYPE/);
-    expect(h.client.send("LPOP", ["z"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("RPUSH", ["z", "a"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("LPOP", ["z"])).rejects.toThrow(/WRONGTYPE/);
   });
 
   test("zset ops on string/list keys error with WRONGTYPE", async () => {
     await h.client.set("str", "v");
-    expect(h.client.send("ZADD", ["str", "1", "a"])).rejects.toThrow(/WRONGTYPE/);
-    expect(h.client.send("ZSCORE", ["str", "a"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("ZADD", ["str", "1", "a"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("ZSCORE", ["str", "a"])).rejects.toThrow(/WRONGTYPE/);
     await h.client.send("RPUSH", ["l", "a"]);
-    expect(h.client.send("ZADD", ["l", "1", "a"])).rejects.toThrow(/WRONGTYPE/);
-    expect(h.client.send("ZRANGE", ["l", "0", "-1"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("ZADD", ["l", "1", "a"])).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.send("ZRANGE", ["l", "0", "-1"])).rejects.toThrow(/WRONGTYPE/);
   });
 
   test("string ops on list/zset keys error with WRONGTYPE", async () => {
     await h.client.send("RPUSH", ["l", "a"]);
-    expect(h.client.get("l")).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.get("l")).rejects.toThrow(/WRONGTYPE/);
     await h.client.send("ZADD", ["z", "1", "a"]);
-    expect(h.client.incr("z")).rejects.toThrow(/WRONGTYPE/);
+    await expect(h.client.incr("z")).rejects.toThrow(/WRONGTYPE/);
   });
 
   test("SET overwrites list and zset keys (Redis semantics)", async () => {

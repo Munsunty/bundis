@@ -78,7 +78,7 @@ export function echo(ctx: CommandContext): Reply {
 
 export function quit(ctx: CommandContext): null {
   ctx.conn.send(R.ok());
-  ctx.conn.end(); // flushes any corked replies before closing
+  ctx.conn.end(); // delivers every pending reply, then closes
   return null; // reply already written; socket is closing
 }
 

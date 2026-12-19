@@ -23,13 +23,13 @@ describe("review fixes", () => {
 
   test("SPOP with negative count errors like Redis", async () => {
     await h.client.sadd("s", "a", "b", "c");
-    expect(h.client.send("SPOP", ["s", "-1"])).rejects.toThrow(/must be positive/);
+    await expect(h.client.send("SPOP", ["s", "-1"])).rejects.toThrow(/must be positive/);
   });
 
   test("SPOP/SRANDMEMBER reject extra arguments", async () => {
     await h.client.sadd("s", "a");
-    expect(h.client.send("SPOP", ["s", "1", "junk"])).rejects.toThrow(/syntax/);
-    expect(h.client.send("SRANDMEMBER", ["s", "1", "junk"])).rejects.toThrow(/syntax/);
+    await expect(h.client.send("SPOP", ["s", "1", "junk"])).rejects.toThrow(/syntax/);
+    await expect(h.client.send("SRANDMEMBER", ["s", "1", "junk"])).rejects.toThrow(/syntax/);
   });
 
   test("SPOP/SRANDMEMBER stay uniform-correct on a small set", async () => {
@@ -42,8 +42,8 @@ describe("review fixes", () => {
 
   test("EXPIRE rejects incompatible flag combinations with Redis messages", async () => {
     await h.client.set("k", "v");
-    expect(h.client.send("EXPIRE", ["k", "100", "NX", "XX"])).rejects.toThrow(/not compatible/);
-    expect(h.client.send("EXPIRE", ["k", "100", "GT", "LT"])).rejects.toThrow(/not compatible/);
+    await expect(h.client.send("EXPIRE", ["k", "100", "NX", "XX"])).rejects.toThrow(/not compatible/);
+    await expect(h.client.send("EXPIRE", ["k", "100", "GT", "LT"])).rejects.toThrow(/not compatible/);
   });
 
   test("CONFIG GET dedupes overlapping patterns", async () => {
@@ -57,15 +57,15 @@ describe("review fixes", () => {
   });
 
   test("CONFIG SET validates arity", async () => {
-    expect(h.client.send("CONFIG", ["SET", "appendonly"])).rejects.toThrow(/wrong number/);
+    await expect(h.client.send("CONFIG", ["SET", "appendonly"])).rejects.toThrow(/wrong number/);
   });
 
   test("COMMAND unknown subcommand errors; INFO is positional", async () => {
-    expect(h.client.send("COMMAND", ["BADSUB"])).rejects.toThrow(/Unknown subcommand/);
+    await expect(h.client.send("COMMAND", ["BADSUB"])).rejects.toThrow(/Unknown subcommand/);
     expect((await h.client.send("COMMAND", ["INFO", "get", "set"])) as unknown[]).toHaveLength(2);
   });
 
   test("PUBSUB NUMPAT rejects extra args", async () => {
-    expect(h.client.send("PUBSUB", ["NUMPAT", "x"])).rejects.toThrow();
+    await expect(h.client.send("PUBSUB", ["NUMPAT", "x"])).rejects.toThrow();
   });
 });

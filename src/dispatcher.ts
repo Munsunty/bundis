@@ -170,6 +170,7 @@ const TABLE: Record<string, Handler> = {
   XGROUP: stream.xgroup,
   XINFO: stream.info,
   DUMP: dump.dump,
+  RESTORE: dump.restore,
   TIME: instance.instance,
   LASTSAVE: instance.instance,
   WAIT: instance.instance,
@@ -323,6 +324,9 @@ export function dispatch(
   nowMs: number,
 ): void {
   if (command.name === "") return; // empty multibulk / blank inline line
+  // A closing connection (QUIT, fatal error) runs nothing further: the rest of
+  // its pipeline could not be answered.
+  if (conn.closed) return;
 
   if (server.waiters.defer(conn, command)) return;
   // Auth gate.

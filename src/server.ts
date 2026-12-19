@@ -175,8 +175,7 @@ export function startServer(config: ServerConfig): RunningServer {
   const socket: SocketHandler<Connection> = {
     open(socket: Socket<Connection>) {
       if (clients.size >= config.maxClients) {
-        socket.write("-ERR max number of clients reached\r\n");
-        socket.end();
+        socket.end("-ERR max number of clients reached\r\n");
         return; // socket.data stays unset; close() skips it
       }
       // Nagle interacts badly with small request/reply round-trips.
@@ -223,9 +222,10 @@ export function startServer(config: ServerConfig): RunningServer {
         guard.sub(conn.parser.bufferedBytes); // releasing this connection's inbound bytes
         fatal = true;
       } finally {
-        conn.uncork(); // flush replies (incl. any error) in arrival order
+        // Replies leave in arrival order; a fatal error closes behind its reply.
+        if (fatal) conn.end();
+        else conn.uncork();
       }
-      if (fatal) socket.end();
     },
     drain(socket: Socket<Connection>) {
       socket.data?.flush();

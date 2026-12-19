@@ -9,7 +9,7 @@ import { arities } from "../../src/engine/arity";
 import { mkTempDbPath, cleanupDb } from "../helpers/temp-db";
 import { withServer } from "../helpers/server-harness";
 
-test("Bun 1.4.5 command inventory has handlers and arity checks", () => {
+test("Bun 1.5.0 command inventory has handlers and arity checks", () => {
   const skip = new Set(["constructor", "close", "connect", "duplicate", "send", "getBuffer"]);
   const names = Object.getOwnPropertyNames(RedisClient.prototype)
     .filter(
@@ -20,7 +20,7 @@ test("Bun 1.4.5 command inventory has handlers and arity checks", () => {
     .map((k) => k.toUpperCase());
   const supported = commandNames();
   expect(supported.sort()).toEqual(Object.keys(arities).sort());
-  if (Bun.version === "1.4.5") expect(names).toHaveLength(203);
+  if (Bun.version === "1.5.0") expect(names).toHaveLength(204);
   expect(names.filter((k) => !supported.includes(k))).toEqual([]);
 });
 test("SELECT isolates transactions, scans, caches, FLUSHDB and cross-database COPY", async () => {
@@ -110,13 +110,13 @@ test.skipIf(process.platform === "win32")(
 );
 test("INCREX keeps fixed windows and reports actual increments", () =>
   withServer(async ({ client: c }) => {
-    const inc = (...args: string[]) => c.send("INCREX", ["key", ...args]);
-    expect(await inc("BYINT", "5", "EX", "60")).toEqual([5, 5]);
+    const inc = (...args: (string | number)[]) => c.increx("key", ...args);
+    expect(await inc("BYINT", 5, "EX", 60)).toEqual([5, 5]);
     const expiry = await c.pexpiretime("key");
-    expect(await inc("EX", "1", "ENX")).toEqual([6, 1]);
+    expect(await inc("EX", 1, "ENX")).toEqual([6, 1]);
     expect(await c.pexpiretime("key")).toBe(expiry);
-    expect(await inc("BYINT", "3", "UBOUND", "8")).toEqual([6, 0]);
-    expect(await inc("BYINT", "3", "UBOUND", "8", "SATURATE")).toEqual([8, 2]);
+    expect(await inc("BYINT", 3, "UBOUND", 8)).toEqual([6, 0]);
+    expect(await inc("BYINT", 3, "UBOUND", 8, "SATURATE")).toEqual([8, 2]);
     expect(await inc("BYFLOAT", "0.5", "PERSIST")).toEqual([8.5, 0.5]);
     expect(await c.ttl("key")).toBe(-1);
   }));

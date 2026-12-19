@@ -78,20 +78,20 @@ describe("compat fixes", () => {
   });
 
   test("SET with EX/PX <= 0 errors like Redis", async () => {
-    expect(h.client.send("SET", ["k", "v", "EX", "0"])).rejects.toThrow(/invalid expire time/);
-    expect(h.client.send("SET", ["k", "v", "PX", "-1"])).rejects.toThrow(/invalid expire time/);
+    await expect(h.client.send("SET", ["k", "v", "EX", "0"])).rejects.toThrow(/invalid expire time/);
+    await expect(h.client.send("SET", ["k", "v", "PX", "-1"])).rejects.toThrow(/invalid expire time/);
     expect(await h.client.get("k")).toBeNull();
   });
 
   test("SELECT rejects non-zero DB index instead of silently mapping", async () => {
     expect(await h.client.send("SELECT", ["0"])).toBe("OK");
-    expect(h.client.send("SELECT", ["1"])).rejects.toThrow(/out of range/);
+    await expect(h.client.send("SELECT", ["1"])).rejects.toThrow(/out of range/);
   });
 
   test("SUBSCRIBE inside MULTI is rejected and aborts EXEC", async () => {
     await h.client.send("MULTI", []);
-    expect(h.client.send("SUBSCRIBE", ["ch"])).rejects.toThrow(/not allowed in transactions/);
-    expect(h.client.send("EXEC", [])).rejects.toThrow(/EXECABORT/);
+    await expect(h.client.send("SUBSCRIBE", ["ch"])).rejects.toThrow(/not allowed in transactions/);
+    await expect(h.client.send("EXEC", [])).rejects.toThrow(/EXECABORT/);
   });
 
   test("PUBSUB NUMPAT returns an integer", async () => {

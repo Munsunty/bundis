@@ -4,7 +4,7 @@
 
 ## 실행
 
-저장소 루트에서 Bun 1.4.5로 실행한다. 루프백 TCP와 임시 SQLite 파일을 사용한다. 별도 Redis 서버는 필요 없다.
+저장소 루트에서 Bun 1.5.0으로 실행한다. 루프백 TCP와 임시 SQLite 파일을 사용한다. 별도 Redis 서버는 필요 없다.
 
 ```sh
 bun install

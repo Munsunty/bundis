@@ -30,7 +30,7 @@ describe("zset commands", () => {
     expect(await h.client.send("ZADD", ["z", "XX", "CH", "7", "a", "1", "new"])).toBe(1);
     expect(await h.client.send("ZADD", ["z", "GT", "CH", "3", "a"])).toBe(0);
     expect(await h.client.send("ZADD", ["z", "LT", "CH", "3", "a"])).toBe(1);
-    expect(
+    await expect(
       h.client.send("ZADD", ["z", "NX", "GT", "1", "a"]),
     ).rejects.toThrow(/not compatible/);
   });
@@ -39,7 +39,7 @@ describe("zset commands", () => {
     expect(await h.client.send("ZADD", ["z", "INCR", "2.5", "a"])).toBe(2.5);
     expect(await h.client.send("ZADD", ["z", "INCR", "1.5", "a"])).toBe(4);
     expect(await h.client.send("ZADD", ["z", "NX", "INCR", "1", "a"])).toBeNull();
-    expect(
+    await expect(
       h.client.send("ZADD", ["z", "INCR", "1", "a", "2", "b"]),
     ).rejects.toThrow(/single increment-element pair/);
   });
@@ -102,7 +102,7 @@ describe("zset commands", () => {
       await h.client.send("ZRANGEBYSCORE", ["z", "1", "3", "WITHSCORES", "LIMIT", "0", "1"]),
     ).toEqual([["a", 1]]);
     expect(await h.client.send("ZRANGEBYSCORE", ["z", "5", "9"])).toEqual([]);
-    expect(h.client.send("ZRANGEBYSCORE", ["z", "junk", "3"])).rejects.toThrow(/not a float/);
+    await expect(h.client.send("ZRANGEBYSCORE", ["z", "junk", "3"])).rejects.toThrow(/not a float/);
   });
 
   test("removing the last member removes the key", async () => {

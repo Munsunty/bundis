@@ -5,8 +5,8 @@ import { hashKey as id } from "../sidecar/watch";
 
 import { expiry, fail } from "./shared";
 
-// Redis 8.8 INCREX is reachable through send() on Bun 1.4.5. Compute the
-// whole change before writing, including when the worker is buffering.
+// Redis 8.8 INCREX: `client.increx()` from Bun 1.5, `send()` before. Compute
+// the whole change before writing, including when the worker is buffering.
 export function increx(c: C) {
   let floating = false,
     by: number | undefined,

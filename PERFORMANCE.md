@@ -6,7 +6,7 @@
 
 ## Test conditions
 
-- **17 December 2026** · Bun 1.4.5 · Apple M5, 10 cores · 24 GiB · macOS 27.0.1 (Darwin 27.0.0).
+- **17 December 2026** · Bun 1.4.5 · Apple M5, 10 cores · 24 GiB · macOS 27.0.1 (Darwin 27.0.0). Not yet re-measured for bundis 0.6.5 on Bun 1.5.0.
 - The full run completed 31 cases in 124 seconds. It used the development tree based on `2ec7368` with local changes. The manifest still read `0.5.1`. These results apply to the tested source tree, which includes the expanded command set.
 - The standard `Bun.RedisClient` connected over loopback TCP with automatic reconnection disabled. File-backed SQLite used WAL, `synchronous=NORMAL`, a 64 MiB hot cache and automatic worker maintenance unless a case changed a setting.
 - All cases except the embedded measurements in G1 and G2 used `spawnServer()`. Only E1 used `:memory:` for comparison. Application traffic, remote networks, TLS and a separate Redis server were outside the benchmark.

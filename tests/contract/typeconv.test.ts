@@ -39,11 +39,27 @@ describe("type-conversion contract (§2.4)", () => {
     expect(await h.client.get("absent")).toBeNull();
   });
 
-  test("getBuffer returns a Uint8Array", async () => {
+  test("get with { buffer: true } returns a Buffer; getBuffer (deprecated) returns the same bytes", async () => {
     await h.client.set("k", "v");
-    const buf = await h.client.getBuffer("k");
-    expect(buf).toBeInstanceOf(Uint8Array);
+    const buf = await h.client.get("k", { buffer: true });
+    expect(buf).toBeInstanceOf(Buffer);
     expect([...buf!]).toEqual([118]); // 'v'
+    expect(await h.client.getBuffer("k")).toEqual(buf);
+    expect(await h.client.get("absent", { buffer: true })).toBeNull();
+  });
+
+  test("DUMP returns a Buffer, or null for a missing key", async () => {
+    await h.client.set("k", "v");
+    const payload = await h.client.dump("k");
+    expect(payload).toBeInstanceOf(Buffer);
+    expect(payload!.length).toBeGreaterThan(10);
+    expect(await h.client.dump("absent")).toBeNull();
+  });
+
+  test("INCREX returns [value, increment] as numbers", async () => {
+    expect(await h.client.increx("n", "BYINT", 5, "EX", 60)).toEqual([5, 5]);
+    expect(await h.client.increx("n", "BYINT", 10, "UBOUND", 8)).toEqual([5, 0]);
+    expect(await h.client.increx("n", "BYFLOAT", "0.5")).toEqual([5.5, 0.5]);
   });
 
   test("HGETALL returns an object", async () => {
